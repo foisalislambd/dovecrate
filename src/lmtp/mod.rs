@@ -458,21 +458,20 @@ async fn deliver_to_recipient<S: MailStore>(
     // keeping the original envelope sender.
     let mut redirect_failed = false;
     for target in &redirects {
-        match outbound {
-            Some(transport) => match transport.send(envelope_sender, target, &raw).await {
+        if let Some(transport) = outbound {
+            match transport.send(envelope_sender, target, &raw).await {
                 Ok(()) => info!(%recipient, %target, "Sieve redirect forwarded"),
                 Err(err) => {
                     redirect_failed = true;
                     warn!(error = %err, %recipient, %target, "Sieve redirect send failed");
                 }
-            },
-            None => {
-                redirect_failed = true;
-                warn!(
-                    %recipient, %target,
-                    "Sieve redirect cannot send: no outbound relay configured (set [outbound] smtp_addr / DOVECRATE_OUTBOUND_SMTP_ADDR)"
-                );
             }
+        } else {
+            redirect_failed = true;
+            warn!(
+                %recipient, %target,
+                "Sieve redirect cannot send: no outbound relay configured (set [outbound] smtp_addr / DOVECRATE_OUTBOUND_SMTP_ADDR)"
+            );
         }
     }
     if redirect_failed && delivered_to.is_none() {
@@ -492,25 +491,22 @@ async fn deliver_to_recipient<S: MailStore>(
         if vacation_reply_allowed(msg, recipient, &sender)
             && vacation.would_respond(recipient, &sender, params)
         {
-            match outbound {
-                Some(transport) => {
-                    let reply = build_vacation_reply(recipient, &sender, params, msg, hostname);
-                    match transport.send(recipient, &sender, &reply).await {
-                        Ok(()) => {
-                            vacation.record_response(recipient, &sender, params);
-                            info!(%recipient, %sender, "Sieve vacation auto-reply sent");
-                        }
-                        Err(err) => {
-                            warn!(error = %err, %recipient, %sender, "Sieve vacation auto-reply send failed");
-                        }
+            if let Some(transport) = outbound {
+                let reply = build_vacation_reply(recipient, &sender, params, msg, hostname);
+                match transport.send(recipient, &sender, &reply).await {
+                    Ok(()) => {
+                        vacation.record_response(recipient, &sender, params);
+                        info!(%recipient, %sender, "Sieve vacation auto-reply sent");
+                    }
+                    Err(err) => {
+                        warn!(error = %err, %recipient, %sender, "Sieve vacation auto-reply send failed");
                     }
                 }
-                None => {
-                    warn!(
-                        %recipient, %sender,
-                        "Sieve vacation auto-reply cannot send: no outbound relay configured (set [outbound] smtp_addr / DOVECRATE_OUTBOUND_SMTP_ADDR)"
-                    );
-                }
+            } else {
+                warn!(
+                    %recipient, %sender,
+                    "Sieve vacation auto-reply cannot send: no outbound relay configured (set [outbound] smtp_addr / DOVECRATE_OUTBOUND_SMTP_ADDR)"
+                );
             }
         }
     }
@@ -558,11 +554,11 @@ fn sanitize_header_value(value: &str) -> String {
 
 /// RFC 2047 encoded-word for non-ASCII header values.
 fn encode_header_value(value: &str) -> String {
+    use base64::Engine as _;
     let clean = sanitize_header_value(value);
     if clean.is_ascii() {
         return clean;
     }
-    use base64::Engine as _;
     format!(
         "=?UTF-8?B?{}?=",
         base64::engine::general_purpose::STANDARD.encode(clean.as_bytes())
@@ -582,13 +578,9 @@ fn build_vacation_reply(
         .map(sanitize_header_value)
         .filter(|f| f.contains('@'))
         .unwrap_or_else(|| recipient.to_string());
-    let subject = params
-        .subject
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| {
+    let subject = match params.subject.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
             let orig = original.header("subject").unwrap_or("").trim();
             if orig.is_empty() {
                 "Auto-reply".to_string()
@@ -597,7 +589,8 @@ fn build_vacation_reply(
             } else {
                 format!("Re: {orig}")
             }
-        });
+        }
+    };
     let mut out = String::new();
     out.push_str(&format!("From: {}\r\n", sanitize_header_value(&from)));
     out.push_str(&format!("To: {}\r\n", sanitize_header_value(sender)));
