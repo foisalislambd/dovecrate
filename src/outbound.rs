@@ -1,19 +1,23 @@
 //! Outbound SMTP relay for Sieve-generated mail (RFC 5230 vacation
-//! auto-replies and RFC 5228 `redirect` forwarding).
+//! auto-replies and RFC 5228 `redirect` forwarding) and for JMAP
+//! `EmailSubmission/set` (webmail send).
 //!
 //! dovecrate is a mail *store*: it has no queue and no DKIM keys, so
-//! Sieve actions that generate mail hand the message to the MTA
+//! actions that generate mail hand the message to the MTA
 //! (mxwire) over plain SMTP on the internal network. mxwire treats
 //! peers in its `trusted_relay_networks` as relay-authorized (the
 //! Postfix `mynetworks` model), queues the message, DKIM-signs
 //! local senders and delivers. Without a configured relay these
-//! actions cannot send — LMTP logs that loudly instead of silently
-//! dropping the reply/forward.
+//! actions cannot send — LMTP logs that loudly and JMAP submission
+//! fails with `cannotSend`, instead of silently dropping the mail.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use uuid::Uuid;
+
+use crate::jmap::{SubmissionRequest, SubmissionTransport};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -175,6 +179,35 @@ impl OutboundTransport for SmtpRelayTransport {
     }
 }
 
+/// JMAP `EmailSubmission/set` over the same SMTP relay: one SMTP
+/// transaction per envelope recipient, so a single bad recipient
+/// cannot block (or silently swallow) delivery to the others.
+/// All envelope addresses are validated before anything is sent.
+#[async_trait]
+impl SubmissionTransport for SmtpRelayTransport {
+    async fn send(&self, req: SubmissionRequest) -> Result<String, String> {
+        if !valid_envelope_addr(&req.from) {
+            return Err(format!("invalid envelope sender {:?}", req.from));
+        }
+        if req.rcpt_to.is_empty() {
+            return Err("no envelope recipients".to_string());
+        }
+        for rcpt in &req.rcpt_to {
+            if !valid_envelope_addr(rcpt) {
+                return Err(format!("invalid envelope recipient {rcpt:?}"));
+            }
+        }
+        for rcpt in &req.rcpt_to {
+            OutboundTransport::send(self, &req.from, rcpt, &req.raw_message)
+                .await
+                .map_err(|e| format!("delivery to {rcpt} failed: {e}"))?;
+        }
+        // The relay owns the real queue; this id only identifies the
+        // submission to the JMAP client.
+        Ok(Uuid::new_v4().to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,27 +254,139 @@ mod tests {
             transcript
         });
         let transport = SmtpRelayTransport::new(addr.to_string(), "mail.example.com");
-        transport
-            .send(
-                "alice@example.com",
-                "bob@remote.test",
-                b"Subject: hi\r\n\r\n.line\r\n",
-            )
-            .await
-            .unwrap();
+        OutboundTransport::send(
+            &transport,
+            "alice@example.com",
+            "bob@remote.test",
+            b"Subject: hi\r\n\r\n.line\r\n",
+        )
+        .await
+        .unwrap();
         let transcript = server.await.unwrap();
         assert!(transcript.contains("MAIL FROM:<alice@example.com>"));
         assert!(transcript.contains("RCPT TO:<bob@remote.test>"));
         assert!(transcript.contains("\r\n..line\r\n"), "{transcript:?}");
     }
 
+    /// Fake relay accepting `conns` sequential SMTP transactions,
+    /// returning one transcript per connection.
+    async fn fake_relay(conns: usize) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let mut transcripts = Vec::new();
+            for _ in 0..conns {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut transcript = String::new();
+                w.write_all(b"220 relay ready\r\n").await.unwrap();
+                let mut in_data = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap() == 0 {
+                        break;
+                    }
+                    transcript.push_str(&line);
+                    if in_data {
+                        if line == ".\r\n" {
+                            in_data = false;
+                            w.write_all(b"250 queued\r\n").await.unwrap();
+                        }
+                        continue;
+                    }
+                    let upper = line.to_ascii_uppercase();
+                    if upper.starts_with("DATA") {
+                        in_data = true;
+                        w.write_all(b"354 go\r\n").await.unwrap();
+                    } else if upper.starts_with("QUIT") {
+                        w.write_all(b"221 bye\r\n").await.unwrap();
+                        break;
+                    } else {
+                        w.write_all(b"250 ok\r\n").await.unwrap();
+                    }
+                }
+                transcripts.push(transcript);
+            }
+            transcripts
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn submission_transport_sends_one_transaction_per_recipient() {
+        let (addr, server) = fake_relay(2).await;
+        let transport = SmtpRelayTransport::new(addr, "mail.example.com");
+        let queue_id = SubmissionTransport::send(
+            &transport,
+            SubmissionRequest {
+                account: "alice@example.com".into(),
+                email_id: Uuid::new_v4(),
+                from: "alice@example.com".into(),
+                rcpt_to: vec!["bob@remote.test".into(), "carol@remote.test".into()],
+                raw_message: bytes::Bytes::from_static(
+                    b"From: alice@example.com\r\nSubject: hi\r\n\r\nbody\r\n",
+                ),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(Uuid::parse_str(&queue_id).is_ok(), "{queue_id}");
+        let transcripts = server.await.unwrap();
+        assert_eq!(transcripts.len(), 2);
+        assert!(transcripts[0].contains("MAIL FROM:<alice@example.com>"));
+        assert!(transcripts[0].contains("RCPT TO:<bob@remote.test>"));
+        assert!(transcripts[1].contains("RCPT TO:<carol@remote.test>"));
+        for t in &transcripts {
+            assert!(t.contains("Subject: hi"), "{t:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn submission_transport_validates_envelope_before_connecting() {
+        // Port 1 is unreachable: any connection attempt would fail
+        // with a connect error, so these errors prove validation
+        // happens first (and for every recipient, not just the first).
+        let transport = SmtpRelayTransport::new("127.0.0.1:1", "mail.example.com");
+        let req = |from: &str, rcpt_to: Vec<&str>| SubmissionRequest {
+            account: "alice@example.com".into(),
+            email_id: Uuid::new_v4(),
+            from: from.into(),
+            rcpt_to: rcpt_to.into_iter().map(ToString::to_string).collect(),
+            raw_message: bytes::Bytes::from_static(b"Subject: hi\r\n\r\nbody"),
+        };
+        let err = SubmissionTransport::send(&transport, req("", vec!["bob@remote.test"]))
+            .await
+            .unwrap_err();
+        assert!(err.contains("invalid envelope sender"), "{err}");
+        let err = SubmissionTransport::send(&transport, req("alice@example.com", vec![]))
+            .await
+            .unwrap_err();
+        assert!(err.contains("no envelope recipients"), "{err}");
+        let err = SubmissionTransport::send(
+            &transport,
+            req("alice@example.com", vec!["bob@remote.test", "bad\r\nRCPT"]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("invalid envelope recipient"), "{err}");
+    }
+
     #[tokio::test]
     async fn smtp_relay_rejects_bad_addresses_without_connecting() {
         let transport = SmtpRelayTransport::new("127.0.0.1:1", "mail.example.com");
-        assert!(transport
-            .send("a@b\r\nRCPT TO:<x@y>", "bob@remote.test", b"x")
-            .await
-            .is_err());
-        assert!(transport.send("", "not-an-address", b"x").await.is_err());
+        assert!(OutboundTransport::send(
+            &transport,
+            "a@b\r\nRCPT TO:<x@y>",
+            "bob@remote.test",
+            b"x"
+        )
+        .await
+        .is_err());
+        assert!(
+            OutboundTransport::send(&transport, "", "not-an-address", b"x")
+                .await
+                .is_err()
+        );
     }
 }

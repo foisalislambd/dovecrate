@@ -59,8 +59,10 @@ quota_bytes = 1073741824
 #               X-Dovecrate-Account: user@example.com
 
 [outbound]
-# SMTP relay for Sieve-generated mail (vacation auto-replies and
-# redirect/forwarding). In the mailox stack: mxwire on the internal
+# SMTP relay for outbound mail: Sieve-generated mail (vacation
+# auto-replies, redirect/forwarding) and JMAP EmailSubmission/set
+# (webmail send — without a relay, submission fails with cannotSend).
+# In the mailox stack: mxwire on the internal
 # network (it relay-authorizes this host via trusted_relay_networks).
 # Env DOVECRATE_OUTBOUND_SMTP_ADDR overrides smtp_addr.
 # smtp_addr = "mxwire:25"

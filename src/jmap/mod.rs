@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 /// Maximum size of a single JMAP blob upload (25 MiB); larger uploads get HTTP 413.
@@ -992,25 +992,44 @@ async fn handle_email_set<S: MailStore>(
                 }
             }
 
-            // Move mailbox if mailboxIds provided
+            // Move mailbox if mailboxIds provided, either as a whole
+            // object or as JSON-pointer patches ("mailboxIds/<id>":
+            // true adds, null/false removes) — the form clients use
+            // in onSuccessUpdateEmail to file a sent message in Sent
+            // and remove it from Drafts. A message lives in one
+            // mailbox here, so adding another mailbox is a move.
+            let mut added_mailboxes: Vec<Uuid> = Vec::new();
             if let Some(mb_obj) = patch.get("mailboxIds").and_then(Value::as_object) {
-                if let Some(dest_id) = mb_obj
-                    .iter()
-                    .find(|(_, v)| v.as_bool().unwrap_or(false))
-                    .and_then(|(k, _)| Uuid::parse_str(k).ok())
-                {
-                    if dest_id != stored.meta.mailbox_id {
-                        if let Ok(dest_mb) = store.get_mailbox_by_id(account, dest_id).await {
-                            let _ = store
-                                .move_messages(
-                                    account,
-                                    stored.meta.mailbox_id,
-                                    &[stored.meta.uid],
-                                    &dest_mb.name,
-                                )
-                                .await;
-                        }
+                added_mailboxes.extend(
+                    mb_obj
+                        .iter()
+                        .filter(|(_, v)| v.as_bool().unwrap_or(false))
+                        .filter_map(|(k, _)| Uuid::parse_str(k).ok()),
+                );
+            }
+            if let Some(patch_obj) = patch.as_object() {
+                added_mailboxes.extend(patch_obj.iter().filter_map(|(k, v)| {
+                    let id = k.strip_prefix("mailboxIds/")?;
+                    if v.as_bool() == Some(true) {
+                        Uuid::parse_str(id).ok()
+                    } else {
+                        None
                     }
+                }));
+            }
+            if let Some(dest_id) = added_mailboxes
+                .into_iter()
+                .find(|id| *id != stored.meta.mailbox_id)
+            {
+                if let Ok(dest_mb) = store.get_mailbox_by_id(account, dest_id).await {
+                    let _ = store
+                        .move_messages(
+                            account,
+                            stored.meta.mailbox_id,
+                            &[stored.meta.uid],
+                            &dest_mb.name,
+                        )
+                        .await;
                 }
             }
 
@@ -1813,6 +1832,9 @@ async fn handle_email_submission_set<S: MailStore>(
     let old_state = compute_account_state(store, account).await.to_string();
     let mut created = Map::new();
     let mut not_created = Map::new();
+    // Creation id -> email id, for resolving "#<creation id>" keys in
+    // onSuccessUpdateEmail / onSuccessDestroyEmail (RFC 8621 §7.5).
+    let mut created_email_ids: HashMap<String, String> = HashMap::new();
 
     if let Some(create_map) = args.get("create").and_then(Value::as_object) {
         for (client_id, spec) in create_map {
@@ -1853,31 +1875,44 @@ async fn handle_email_submission_set<S: MailStore>(
                 rcpt_to.clone_from(&stored.meta.headers.to);
             }
 
-            let submission_id = if let Some(tx) = transport {
-                match tx
-                    .send(SubmissionRequest {
-                        account: account.to_string(),
-                        email_id,
-                        from: mail_from,
-                        rcpt_to,
-                        raw_message: stored.body.clone(),
-                    })
-                    .await
-                {
-                    Ok(queue_id) => queue_id,
-                    Err(err) => {
-                        not_created.insert(
-                            client_id.clone(),
-                            json!({"type": "cannotSend", "description": err}),
-                        );
-                        continue;
-                    }
+            // Never fake success: without a transport nothing would
+            // be delivered, and the client would believe mail sent
+            // that silently vanished.
+            let Some(tx) = transport else {
+                warn!(%account, %email_id, "JMAP EmailSubmission rejected: no outbound SMTP relay configured");
+                not_created.insert(
+                    client_id.clone(),
+                    json!({
+                        "type": "cannotSend",
+                        "description": "no outbound SMTP relay configured \
+                            (set DOVECRATE_OUTBOUND_SMTP_ADDR or [outbound] smtp_addr); \
+                            message was not sent"
+                    }),
+                );
+                continue;
+            };
+            let submission_id = match tx
+                .send(SubmissionRequest {
+                    account: account.to_string(),
+                    email_id,
+                    from: mail_from,
+                    rcpt_to,
+                    raw_message: stored.body.clone(),
+                })
+                .await
+            {
+                Ok(queue_id) => queue_id,
+                Err(err) => {
+                    not_created.insert(
+                        client_id.clone(),
+                        json!({"type": "cannotSend", "description": err}),
+                    );
+                    continue;
                 }
-            } else {
-                Uuid::new_v4().to_string()
             };
 
             info!(%account, %email_id, %submission_id, "JMAP EmailSubmission dispatched");
+            created_email_ids.insert(client_id.clone(), email_id.to_string());
             created.insert(
                 client_id.clone(),
                 json!({
@@ -1889,18 +1924,45 @@ async fn handle_email_submission_set<S: MailStore>(
         }
     }
 
-    // Apply optional onSuccessUpdateEmail / onSuccessDestroyEmail hooks
+    // Apply optional onSuccessUpdateEmail / onSuccessDestroyEmail hooks.
+    // A "#<creation id>" key/entry refers to the email submitted by
+    // that creation in this call; it applies only if that creation
+    // succeeded. Plain email ids pass through unchanged.
+    let resolve_hook_id = |key: &str| -> Option<String> {
+        match key.strip_prefix('#') {
+            Some(client_id) => created_email_ids.get(client_id).cloned(),
+            None => Some(key.to_string()),
+        }
+    };
     if let Some(on_update) = args.get("onSuccessUpdateEmail").and_then(Value::as_object) {
         let mut update_map = Map::new();
         for (k, v) in on_update {
-            let clean_id = k.trim_start_matches('#');
-            update_map.insert(clean_id.to_string(), v.clone());
+            if let Some(email_id) = resolve_hook_id(k) {
+                update_map.insert(email_id, v.clone());
+            }
         }
-        let _ = handle_email_set(store, None, blobs, account, &json!({"update": update_map})).await;
+        if !update_map.is_empty() {
+            let _ =
+                handle_email_set(store, None, blobs, account, &json!({"update": update_map})).await;
+        }
     }
     if let Some(on_destroy) = args.get("onSuccessDestroyEmail").and_then(Value::as_array) {
-        let _ =
-            handle_email_set(store, None, blobs, account, &json!({"destroy": on_destroy})).await;
+        let destroy_ids: Vec<Value> = on_destroy
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(resolve_hook_id)
+            .map(Value::String)
+            .collect();
+        if !destroy_ids.is_empty() {
+            let _ = handle_email_set(
+                store,
+                None,
+                blobs,
+                account,
+                &json!({"destroy": destroy_ids}),
+            )
+            .await;
+        }
     }
 
     let new_state = compute_account_state(store, account).await.to_string();
@@ -2031,6 +2093,20 @@ mod tests {
 
     use super::*;
 
+    #[derive(Debug, Default)]
+    struct RecordingTransport {
+        sent: std::sync::Mutex<Vec<SubmissionRequest>>,
+    }
+
+    #[async_trait]
+    impl SubmissionTransport for RecordingTransport {
+        async fn send(&self, req: SubmissionRequest) -> Result<String, String> {
+            let id = format!("queued-{}", req.email_id);
+            self.sent.lock().unwrap().push(req);
+            Ok(id)
+        }
+    }
+
     #[tokio::test]
     async fn jmap_discovery_mailbox_email_backref_thread_and_submission() {
         let store = Arc::new(InMemoryMailStore::new());
@@ -2056,11 +2132,15 @@ mod tests {
         fts.index_raw_message("alice@example.com", meta.mailbox_id, meta.uid, &raw)
             .unwrap();
 
-        let app = router(JmapState::new(
-            Arc::clone(&store),
-            Some(Arc::clone(&fts)),
-            "https://mail.example.com",
-        ));
+        let transport = Arc::new(RecordingTransport::default());
+        let app = router(
+            JmapState::new(
+                Arc::clone(&store),
+                Some(Arc::clone(&fts)),
+                "https://mail.example.com",
+            )
+            .with_submission_transport(transport.clone()),
+        );
 
         let auth = format!("Basic {}", BASE64.encode("alice@example.com:secret"));
 
@@ -2142,8 +2222,9 @@ mod tests {
         assert_eq!(calls[3][1]["list"].as_array().unwrap().len(), 1);
         // Email/set marked $seen
         assert!(calls[4][1]["updated"].get(meta.id.to_string()).is_some());
-        // EmailSubmission/set accepted
+        // EmailSubmission/set accepted and actually handed to the transport
         assert!(calls[5][1]["created"].get("sub1").is_some());
+        assert_eq!(transport.sent.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -3165,5 +3246,219 @@ mod attachment_mime_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use std::sync::{Arc, Mutex};
+
+    use crate::store::{Flag, InMemoryMailStore, MailStore, DEFAULT_QUOTA_BYTES};
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct RecordingTransport {
+        sent: Mutex<Vec<SubmissionRequest>>,
+    }
+
+    #[async_trait]
+    impl SubmissionTransport for RecordingTransport {
+        async fn send(&self, req: SubmissionRequest) -> Result<String, String> {
+            let id = format!("queued-{}", req.email_id);
+            self.sent.lock().unwrap().push(req);
+            Ok(id)
+        }
+    }
+
+    async fn post_jmap(app: &Router, auth: &str, req: &Value) -> Value {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jmap")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Account with one $draft message in Drafts; returns
+    /// (`store`, `drafts_id`, `sent_id`, `draft_email_id`).
+    async fn setup() -> (Arc<InMemoryMailStore>, Uuid, Uuid, Uuid) {
+        let store = Arc::new(InMemoryMailStore::new());
+        store
+            .ensure_account("alice@example.com", "secret", DEFAULT_QUOTA_BYTES)
+            .await
+            .unwrap();
+        let drafts = store
+            .get_mailbox("alice@example.com", "Drafts")
+            .await
+            .unwrap();
+        let sent = store
+            .get_mailbox("alice@example.com", "Sent")
+            .await
+            .unwrap();
+        let meta = store
+            .append_message(AppendRequest {
+                account: "alice@example.com".into(),
+                mailbox: "Drafts".into(),
+                raw: Bytes::from_static(
+                    b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Hi\r\n\r\nHello",
+                ),
+                flags: BTreeSet::from([Flag::Draft]),
+                internal_date: None,
+            })
+            .await
+            .unwrap();
+        (store, drafts.id, sent.id, meta.id)
+    }
+
+    fn submission_req(email_id: Uuid, drafts_id: Uuid, sent_id: Uuid) -> Value {
+        json!({
+            "using": [CAP_CORE, CAP_MAIL, CAP_SUBMISSION],
+            "methodCalls": [["EmailSubmission/set", {
+                "accountId": "alice@example.com",
+                "create": {"send": {
+                    "emailId": email_id.to_string(),
+                    "envelope": {
+                        "mailFrom": {"email": "alice@example.com"},
+                        "rcptTo": [
+                            {"email": "bob@example.com"},
+                            {"email": "carol@example.com"}
+                        ]
+                    }
+                }},
+                "onSuccessUpdateEmail": {"#send": {
+                    format!("mailboxIds/{sent_id}"): true,
+                    format!("mailboxIds/{drafts_id}"): null,
+                    "keywords/$draft": null,
+                    "keywords/$seen": true
+                }}
+            }, "s1"]]
+        })
+    }
+
+    #[tokio::test]
+    async fn submission_on_success_update_moves_draft_to_sent_and_clears_draft() {
+        let (store, drafts_id, sent_id, email_id) = setup().await;
+        let transport = Arc::new(RecordingTransport::default());
+        let app = router(
+            JmapState::new(Arc::clone(&store), None, "https://mail.example.com")
+                .with_submission_transport(transport.clone()),
+        );
+        let auth = format!("Basic {}", BASE64.encode("alice@example.com:secret"));
+
+        let resp = post_jmap(&app, &auth, &submission_req(email_id, drafts_id, sent_id)).await;
+        let result = &resp["methodResponses"][0][1];
+        assert!(result["created"].get("send").is_some(), "{result}");
+        assert!(result["notCreated"].as_object().unwrap().is_empty());
+
+        {
+            let sent_reqs = transport.sent.lock().unwrap();
+            assert_eq!(sent_reqs.len(), 1);
+            assert_eq!(sent_reqs[0].from, "alice@example.com");
+            assert_eq!(
+                sent_reqs[0].rcpt_to,
+                vec!["bob@example.com", "carol@example.com"]
+            );
+        }
+
+        // "#send" resolved to the submitted email: now in Sent,
+        // $draft cleared, $seen set.
+        let stored = store
+            .get_message_by_id("alice@example.com", email_id)
+            .await
+            .unwrap();
+        assert_eq!(stored.meta.mailbox_id, sent_id);
+        assert!(!stored.meta.flags.contains(&Flag::Draft));
+        assert!(stored.meta.flags.contains(&Flag::Seen));
+    }
+
+    #[tokio::test]
+    async fn submission_without_transport_is_cannot_send_and_keeps_draft() {
+        let (store, drafts_id, sent_id, email_id) = setup().await;
+        // No submission transport wired: must not fake success.
+        let app = router(JmapState::new(
+            Arc::clone(&store),
+            None,
+            "https://mail.example.com",
+        ));
+        let auth = format!("Basic {}", BASE64.encode("alice@example.com:secret"));
+
+        let resp = post_jmap(&app, &auth, &submission_req(email_id, drafts_id, sent_id)).await;
+        let result = &resp["methodResponses"][0][1];
+        assert!(result["created"].get("send").is_none(), "{result}");
+        let err = &result["notCreated"]["send"];
+        assert_eq!(err["type"], "cannotSend", "{result}");
+        assert!(
+            err["description"]
+                .as_str()
+                .unwrap()
+                .contains("no outbound SMTP relay configured"),
+            "{err}"
+        );
+
+        // The failed creation's onSuccessUpdateEmail must not apply.
+        let stored = store
+            .get_message_by_id("alice@example.com", email_id)
+            .await
+            .unwrap();
+        assert_eq!(stored.meta.mailbox_id, drafts_id);
+        assert!(stored.meta.flags.contains(&Flag::Draft));
+    }
+
+    #[tokio::test]
+    async fn on_success_destroy_resolves_creation_id_and_plain_ids_pass_through() {
+        let (store, _drafts_id, _sent_id, email_id) = setup().await;
+        let other = store
+            .append_message(AppendRequest {
+                account: "alice@example.com".into(),
+                mailbox: "Drafts".into(),
+                raw: Bytes::from_static(b"From: alice@example.com\r\nSubject: Other\r\n\r\nx"),
+                flags: BTreeSet::from([Flag::Draft]),
+                internal_date: None,
+            })
+            .await
+            .unwrap();
+        let transport = Arc::new(RecordingTransport::default());
+        let app = router(
+            JmapState::new(Arc::clone(&store), None, "https://mail.example.com")
+                .with_submission_transport(transport.clone()),
+        );
+        let auth = format!("Basic {}", BASE64.encode("alice@example.com:secret"));
+
+        let req = json!({
+            "using": [CAP_CORE, CAP_MAIL, CAP_SUBMISSION],
+            "methodCalls": [["EmailSubmission/set", {
+                "accountId": "alice@example.com",
+                "create": {"send": {"emailId": email_id.to_string()}},
+                "onSuccessDestroyEmail": ["#send", other.id.to_string(), "#missing"]
+            }, "s1"]]
+        });
+        let resp = post_jmap(&app, &auth, &req).await;
+        let result = &resp["methodResponses"][0][1];
+        assert!(result["created"].get("send").is_some(), "{result}");
+        assert_eq!(transport.sent.lock().unwrap().len(), 1);
+        assert!(store
+            .get_message_by_id("alice@example.com", email_id)
+            .await
+            .is_err());
+        assert!(store
+            .get_message_by_id("alice@example.com", other.id)
+            .await
+            .is_err());
     }
 }

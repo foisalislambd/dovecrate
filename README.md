@@ -37,7 +37,7 @@ It also runs standalone with accounts declared in its config file.
 - **Embedded full-text search** — Tantivy indexing inside the daemon, no external search service.
 - **Compressed mail storage** — content-addressed (SHA-256) filesystem blob store with Zstd (or gzip/none) compression; metadata in PostgreSQL with migrations run automatically on startup, or in memory for development.
 - **Per-account control** — quotas, per-protocol access toggles (IMAP, POP3, Sieve, DAV, JMAP) and per-protocol app passwords (Argon2id hashes provisioned by mailox) per account.
-- **Sieve filtering** — server-side filter scripts applied on LMTP delivery, manageable by users over ManageSieve. `vacation` auto-replies (once per sender per interval, auto-submitted/list mail suppressed) and `redirect` forwarding are submitted to the MTA via the `[outbound]` SMTP relay (`DOVECRATE_OUTBOUND_SMTP_ADDR`, e.g. `mxwire:25` on a trusted internal network).
+- **Sieve filtering** — server-side filter scripts applied on LMTP delivery, manageable by users over ManageSieve. `vacation` auto-replies (once per sender per interval, auto-submitted/list mail suppressed) and `redirect` forwarding — and JMAP `EmailSubmission/set` webmail sends — are submitted to the MTA via the `[outbound]` SMTP relay (`DOVECRATE_OUTBOUND_SMTP_ADDR`, e.g. `mxwire:25` on a trusted internal network).
 - **Observability** — HTTP health and Prometheus metrics endpoints alongside JMAP.
 
 ## Quick start
@@ -80,7 +80,7 @@ One TOML file, passed with `--config` (or the `DOVECRATE_CONFIG` environment var
 | `[pop3]` | `enabled`, `bind`, optional `pop3s_bind`, `hostname` |
 | `[lmtp]` | `enabled`, `bind`, `hostname`, `max_message_size` |
 | `[managesieve]` | `enabled`, `bind` |
-| `[outbound]` | `smtp_addr`, `helo_domain` — relay for Sieve vacation/redirect mail |
+| `[outbound]` | `smtp_addr`, `helo_domain` — relay for Sieve vacation/redirect mail and JMAP `EmailSubmission/set` (webmail send) |
 | `[jmap]` | `enabled`, `bind`, `base_url`, optional `service_secret` for mailox provisioning (prefer the `DOVECRATE_JMAP_SERVICE_SECRET` env var) |
 | `[[accounts]]` | Standalone accounts: `email`, `password` (plaintext is hashed before storage; an Argon2id PHC string is stored as-is), `quota_bytes`, per-protocol access toggles |
 
