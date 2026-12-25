@@ -6,6 +6,7 @@ pub mod fts;
 pub mod imap;
 pub mod jmap;
 pub mod lmtp;
+pub mod outbound;
 pub mod pop3;
 pub mod sieve;
 pub mod store;

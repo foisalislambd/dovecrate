@@ -60,6 +60,10 @@ impl<B: BlobStore> PgMailStore<B> {
             .execute(&self.pool)
             .await
             .map_err(|e| StoreError::Database(format!("migration 0003 failed: {e}")))?;
+        sqlx::raw_sql(include_str!("../../migrations/0004_app_passwords.sql"))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Database(format!("migration 0004 failed: {e}")))?;
         Ok(())
     }
 
@@ -71,6 +75,75 @@ impl<B: BlobStore> PgMailStore<B> {
     /// Returns a reference to the underlying blob store.
     pub fn blob_store(&self) -> &B {
         &self.blobs
+    }
+
+    /// Primary password OR an active app password (scoped to
+    /// `protocol` when given). App-password hashes are provisioned
+    /// by mailox into `app_passwords`; SMTP verifies them in mxwire
+    /// against the mailox DB, IMAP/POP3/Sieve/JMAP verify here.
+    async fn authenticate_inner(
+        &self,
+        email: &str,
+        password: &str,
+        protocol: Option<Protocol>,
+    ) -> StoreResult<bool> {
+        let key = normalize_account(email);
+        let row: Option<(Uuid, String, bool)> = sqlx::query_as(
+            "SELECT id, password_hash, active FROM accounts WHERE LOWER(email) = $1",
+        )
+        .bind(&key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((account_id, stored, active)) = row else {
+            // Unknown account: dummy verify for timing, then fail.
+            let candidate = password.to_string();
+            let _ = tokio::task::spawn_blocking(move || verify_password("", &candidate)).await;
+            return Ok(false);
+        };
+        if !active {
+            let candidate = password.to_string();
+            let _ = tokio::task::spawn_blocking(move || verify_password(&stored, &candidate)).await;
+            return Ok(false);
+        }
+        let app_hashes: Vec<(String,)> = match protocol {
+            Some(proto) => {
+                let names: Vec<String> = proto
+                    .app_password_protocols()
+                    .iter()
+                    .map(|n| (*n).to_string())
+                    .collect();
+                sqlx::query_as(
+                    "SELECT password_hash FROM app_passwords \
+                     WHERE account_id = $1 AND active AND protocols && $2::text[] \
+                     ORDER BY created_at DESC LIMIT 20",
+                )
+                .bind(account_id)
+                .bind(&names)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as(
+                    "SELECT password_hash FROM app_passwords \
+                     WHERE account_id = $1 AND active \
+                     ORDER BY created_at DESC LIMIT 20",
+                )
+                .bind(account_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        // Argon2 verify is CPU-heavy; keep it off the async worker threads.
+        let candidate = password.to_string();
+        let verified = tokio::task::spawn_blocking(move || {
+            verify_password(&stored, &candidate)
+                || app_hashes
+                    .iter()
+                    .any(|(hash,)| verify_password(hash, &candidate))
+        })
+        .await
+        .unwrap_or(false);
+        Ok(verified)
     }
 
     async fn resolve_account_id(&self, account: &str) -> StoreResult<Uuid> {
@@ -254,20 +327,57 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
     }
 
     async fn authenticate(&self, email: &str, password: &str) -> StoreResult<bool> {
-        let key = normalize_account(email);
-        let row: Option<(String, bool)> =
-            sqlx::query_as("SELECT password_hash, active FROM accounts WHERE LOWER(email) = $1")
-                .bind(&key)
-                .fetch_optional(&self.pool)
-                .await?;
-        let (stored, active) = row.unwrap_or_default();
-        // Argon2 verify is CPU-heavy; keep it off the async worker threads.
-        // Unknown/inactive accounts still run a (dummy) verify for timing.
-        let candidate = password.to_string();
-        let verified = tokio::task::spawn_blocking(move || verify_password(&stored, &candidate))
-            .await
-            .unwrap_or(false);
-        Ok(active && verified)
+        self.authenticate_inner(email, password, None).await
+    }
+
+    async fn authenticate_for(
+        &self,
+        email: &str,
+        password: &str,
+        protocol: Protocol,
+    ) -> StoreResult<bool> {
+        Ok(self
+            .authenticate_inner(email, password, Some(protocol))
+            .await?
+            && self.protocol_access(email, protocol).await?)
+    }
+
+    async fn upsert_app_password(
+        &self,
+        id: Uuid,
+        email: &str,
+        password_hash: &str,
+        protocols: &[String],
+        active: bool,
+    ) -> StoreResult<()> {
+        let account_id = self.resolve_account_id(email).await?;
+        let protocols: Vec<String> = protocols.iter().map(|p| p.to_ascii_lowercase()).collect();
+        sqlx::query(
+            "INSERT INTO app_passwords (id, account_id, password_hash, protocols, active) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (id) DO UPDATE SET \
+                 account_id = EXCLUDED.account_id, \
+                 password_hash = EXCLUDED.password_hash, \
+                 protocols = EXCLUDED.protocols, \
+                 active = EXCLUDED.active, \
+                 updated_at = NOW()",
+        )
+        .bind(id)
+        .bind(account_id)
+        .bind(password_hash)
+        .bind(&protocols)
+        .bind(active)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_app_password(&self, id: Uuid) -> StoreResult<()> {
+        sqlx::query("DELETE FROM app_passwords WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn protocol_access(&self, email: &str, protocol: Protocol) -> StoreResult<bool> {

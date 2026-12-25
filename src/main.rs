@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use dovecrate::fts::FtsIndex;
 use dovecrate::imap::{ImapConfig, ImapServer};
 use dovecrate::lmtp::{LmtpConfig, LmtpServer};
+use dovecrate::outbound::SmtpRelayTransport;
 use dovecrate::pop3::{Pop3Config, Pop3Server};
 use dovecrate::sieve::{parse_script, ManageSieveConfig, ManageSieveServer};
 use dovecrate::store::{
@@ -245,6 +246,23 @@ async fn serve_with_store<S: MailStore + 'static>(
 
     if cfg.lmtp.enabled {
         let listener = TcpListener::bind(cfg.lmtp.bind).await?;
+        let outbound_addr = std::env::var("DOVECRATE_OUTBOUND_SMTP_ADDR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| cfg.outbound.smtp_addr.clone());
+        let outbound = outbound_addr.map(|addr| {
+            info!(relay = %addr, "Sieve vacation/redirect mail will relay via SMTP");
+            Arc::new(SmtpRelayTransport::new(
+                addr,
+                cfg.outbound
+                    .helo_domain
+                    .clone()
+                    .unwrap_or_else(|| cfg.lmtp.hostname.clone()),
+            )) as Arc<dyn dovecrate::outbound::OutboundTransport>
+        });
+        if outbound.is_none() {
+            warn!("no outbound SMTP relay configured: Sieve vacation replies and redirects cannot send (set DOVECRATE_OUTBOUND_SMTP_ADDR or [outbound] smtp_addr)");
+        }
         let server = LmtpServer::new(
             Arc::clone(&store),
             Some(Arc::clone(&fts)),
@@ -253,6 +271,7 @@ async fn serve_with_store<S: MailStore + 'static>(
                 hostname: cfg.lmtp.hostname.clone(),
                 max_message_size: cfg.lmtp.max_message_size,
                 metrics: Some(Arc::clone(&metrics)),
+                outbound,
                 ..LmtpConfig::default()
             },
         );

@@ -278,6 +278,21 @@ impl Default for AccountAccess {
     }
 }
 
+impl Protocol {
+    /// App-password protocol names that authorize this protocol.
+    /// `imap` also covers POP3/JMAP (mail-access credentials created
+    /// before POP3 was a selectable protocol keep working there).
+    pub fn app_password_protocols(self) -> &'static [&'static str] {
+        match self {
+            Protocol::Imap => &["imap"],
+            Protocol::Pop3 => &["pop3", "imap"],
+            Protocol::Sieve => &["sieve"],
+            Protocol::Dav => &["dav"],
+            Protocol::Jmap => &["jmap", "imap"],
+        }
+    }
+}
+
 impl AccountAccess {
     /// Whether access via `protocol` is enabled.
     pub fn allows(self, protocol: Protocol) -> bool {

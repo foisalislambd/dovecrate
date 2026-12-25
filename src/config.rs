@@ -23,6 +23,8 @@ pub struct Config {
     #[serde(default)]
     pub jmap: JmapSection,
     #[serde(default)]
+    pub outbound: OutboundSection,
+    #[serde(default)]
     pub accounts: Vec<BootstrapAccount>,
 }
 
@@ -209,6 +211,20 @@ impl Default for JmapSection {
             service_secret: None,
         }
     }
+}
+
+/// Relay for Sieve-generated mail (vacation replies, redirects).
+/// In the mailox stack this is mxwire on the internal network, which
+/// relay-authorizes dovecrate via `trusted_relay_networks`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OutboundSection {
+    /// `host:port` of the SMTP relay, e.g. `mxwire:25`. The
+    /// `DOVECRATE_OUTBOUND_SMTP_ADDR` env var overrides this.
+    #[serde(default)]
+    pub smtp_addr: Option<String>,
+    /// EHLO domain; defaults to the LMTP hostname.
+    #[serde(default)]
+    pub helo_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
