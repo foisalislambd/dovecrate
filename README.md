@@ -7,6 +7,19 @@
 
 **dovecrate** is a modern, memory-safe Rust mail store and mailbox access server built with `#![forbid(unsafe_code)]`. It serves IMAP4rev2/IMAPS, POP3/POP3S, LMTP local delivery, ManageSieve filtering, JMAP over HTTP, and embedded Tantivy full-text search from a single binary backed by compressed filesystem blobs and PostgreSQL (or in-memory metadata for quick local setups).
 
+**Replaces:** Dovecot (IMAP/POP3/LMTP/Sieve) plus a JMAP mail store.
+
+## Architecture
+
+```text
+  mxwire ──LMTP :24──▶ ┌────────────────── dovecrate ──────────────────┐
+  Mail clients ─IMAP/POP3─▶│ mailbox core ─▶ blob store (SHA-256, zstd)  │
+  mailox webmail ─JMAP :8080─▶│ Sieve on delivery   metadata: PostgreSQL │
+  Users ─ManageSieve :4190─▶│ Tantivy full-text search index              │
+  mailox panel ─service auth─▶│ provisioning via JMAP service secret      │
+                           └──────────────────────────────────────────────┘
+```
+
 ## Role in the mailox suite
 
 dovecrate is the mail store of [mailox](https://github.com/foisalislambd/mailox), a self-hosted mail server suite made of five focused Rust engines. mailox is the control plane (admin panel, webmail, provisioning, TLS); dovecrate stores the mail and serves it to clients. In a mailox deployment it:
@@ -147,6 +160,17 @@ dovecrate check-sieve ./filters/default.sieve
 # Start all mailbox listeners (IMAP, POP3, LMTP, ManageSieve, JMAP)
 dovecrate --config dovecrate.toml serve
 ```
+
+## Security
+
+- `#![forbid(unsafe_code)]`; unprivileged user in Docker.
+- TLS for IMAP/POP3 (STARTTLS + implicit); keep LMTP and JMAP/health on private networks.
+- Account passwords stored hashed (Argon2id PHC accepted in config); service secret via environment, ≥ 16 chars, constant-time compared by the caller contract.
+- Per-account quotas and protocol toggles limit abuse; config file `0600`.
+
+## Documentation
+
+Full guides live in [`docs/`](docs/README.md): [installation](docs/installation.md) · [configuration reference](docs/configuration-reference.md) · [protocols & API reference](docs/protocols-or-api-reference.md) · [integration with mailox](docs/integration-with-mailox.md) · [operations](docs/operations.md) · [troubleshooting](docs/troubleshooting.md) · [AI agent guide](docs/ai-agent-guide.md).
 
 ## Development
 
