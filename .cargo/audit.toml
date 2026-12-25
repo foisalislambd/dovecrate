@@ -1,0 +1,9 @@
+# cargo-audit scans the whole Cargo.lock, including optional sqlx drivers
+# that are NOT enabled in Cargo.toml (only the "postgres" feature is used,
+# so sqlx-sqlite/sqlx-mysql are never compiled or shipped). The two
+# advisories below only exist in those disabled optional drivers:
+# - RUSTSEC-2026-0459: libsqlite3-sys via sqlx-sqlite (sqlite feature off)
+# - RUSTSEC-2023-0071: rsa 0.9 via sqlx-mysql (mysql feature off; any direct
+#   rsa dependency in this crate is on the patched 0.10 line)
+[advisories]
+ignore = ["RUSTSEC-2026-0459", "RUSTSEC-2023-0071"]
