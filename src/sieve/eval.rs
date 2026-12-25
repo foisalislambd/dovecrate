@@ -47,6 +47,11 @@ impl SieveMessage {
         self
     }
 
+    /// First value of header `name` (case-insensitive), if present.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.header_values(name).into_iter().next()
+    }
+
     fn header_values(&self, name: &str) -> Vec<&str> {
         let lower = name.to_ascii_lowercase();
         self.headers
@@ -91,34 +96,61 @@ impl VacationTracker {
         Self::default()
     }
 
-    /// Returns true if a vacation auto-reply should be sent and records the send timestamp.
-    pub fn should_respond(&self, account: &str, sender: &str, params: &VacationParams) -> bool {
+    fn key(
+        account: &str,
+        sender: &str,
+        params: &VacationParams,
+    ) -> Option<(String, String, String)> {
         let sender_norm = sender.trim().to_ascii_lowercase();
         if sender_norm.is_empty()
             || sender_norm.starts_with("mailer-daemon@")
             || sender_norm.starts_with("postmaster@")
         {
-            return false;
+            return None;
         }
         let handle = params
             .handle
             .clone()
             .or_else(|| params.subject.clone())
             .unwrap_or_else(|| params.reason.clone());
-        let key = (account.to_ascii_lowercase(), sender_norm, handle);
-        let window = Duration::days(i64::from(params.days.unwrap_or(7).max(1)));
-        let now = Utc::now();
+        Some((account.to_ascii_lowercase(), sender_norm, handle))
+    }
 
-        let Ok(mut guard) = self.sent.lock() else {
+    /// True if a reply is due (no reply to this sender within the
+    /// `:days` window). Does not record anything: call
+    /// [`Self::record_response`] only after the reply was actually
+    /// sent, so a failed send does not suppress replies for days.
+    pub fn would_respond(&self, account: &str, sender: &str, params: &VacationParams) -> bool {
+        let Some(key) = Self::key(account, sender, params) else {
             return false;
         };
-        if let Some(&last_sent) = guard.get(&key) {
-            if now.signed_duration_since(last_sent) < window {
-                return false;
+        let window = Duration::days(i64::from(params.days.unwrap_or(7).max(1)));
+        let Ok(guard) = self.sent.lock() else {
+            return false;
+        };
+        match guard.get(&key) {
+            Some(&last_sent) => Utc::now().signed_duration_since(last_sent) >= window,
+            None => true,
+        }
+    }
+
+    /// Record that a vacation reply was sent to `sender` just now.
+    pub fn record_response(&self, account: &str, sender: &str, params: &VacationParams) {
+        if let Some(key) = Self::key(account, sender, params) {
+            if let Ok(mut guard) = self.sent.lock() {
+                guard.insert(key, Utc::now());
             }
         }
-        guard.insert(key, now);
-        true
+    }
+
+    /// Returns true if a vacation auto-reply should be sent and records the send timestamp.
+    pub fn should_respond(&self, account: &str, sender: &str, params: &VacationParams) -> bool {
+        if self.would_respond(account, sender, params) {
+            self.record_response(account, sender, params);
+            true
+        } else {
+            false
+        }
     }
 }
 

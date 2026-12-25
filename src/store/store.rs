@@ -69,6 +69,30 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
     /// Lists all accounts currently registered in the store.
     async fn list_accounts(&self) -> StoreResult<Vec<String>>;
 
+    /// Upsert an app password (Argon2id PHC hash provisioned by
+    /// mailox) for an account, scoped to `protocols`
+    /// (imap/pop3/sieve/dav/jmap). `id` is mailox's app-password id,
+    /// so re-syncs update in place.
+    async fn upsert_app_password(
+        &self,
+        _id: uuid::Uuid,
+        _email: &str,
+        _password_hash: &str,
+        _protocols: &[String],
+        _active: bool,
+    ) -> StoreResult<()> {
+        Err(crate::store::error::StoreError::InvalidArgument(
+            "app passwords not supported by this store".into(),
+        ))
+    }
+
+    /// Delete an app password by id. Idempotent.
+    async fn delete_app_password(&self, _id: uuid::Uuid) -> StoreResult<()> {
+        Err(crate::store::error::StoreError::InvalidArgument(
+            "app passwords not supported by this store".into(),
+        ))
+    }
+
     /// Creates a new mailbox for an account.
     async fn create_mailbox(
         &self,

@@ -57,3 +57,11 @@ quota_bytes = 1073741824
 # config or (preferred) env DOVECRATE_JMAP_SERVICE_SECRET (>= 16 chars).
 # Callers send: Authorization: Bearer <secret>
 #               X-Dovecrate-Account: user@example.com
+
+[outbound]
+# SMTP relay for Sieve-generated mail (vacation auto-replies and
+# redirect/forwarding). In the mailox stack: mxwire on the internal
+# network (it relay-authorizes this host via trusted_relay_networks).
+# Env DOVECRATE_OUTBOUND_SMTP_ADDR overrides smtp_addr.
+# smtp_addr = "mxwire:25"
+# helo_domain = "mail.example.com"

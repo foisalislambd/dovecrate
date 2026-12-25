@@ -27,6 +27,8 @@ pub const DEFAULT_QUOTA_BYTES: u64 = 1024 * 1024 * 1024;
 struct AccountState {
     /// Argon2id PHC string; never plaintext.
     password_hash: String,
+    /// App passwords: id -> (Argon2id PHC hash, protocols, active).
+    app_passwords: HashMap<Uuid, (String, Vec<String>, bool)>,
     access: AccountAccess,
     quota_limit_bytes: u64,
     used_bytes: u64,
@@ -43,6 +45,7 @@ impl AccountState {
     fn new(email: &str, password: &str, quota_limit_bytes: u64) -> Self {
         let mut state = Self {
             password_hash: password.to_string(),
+            app_passwords: HashMap::new(),
             access: AccountAccess::default(),
             quota_limit_bytes,
             used_bytes: 0,
@@ -136,6 +139,47 @@ impl<B: BlobStore> InMemoryMailStore<B> {
     pub fn blob_store(&self) -> &B {
         &self.blobs
     }
+
+    async fn authenticate_inner(
+        &self,
+        email: &str,
+        password: &str,
+        protocol: Option<Protocol>,
+    ) -> StoreResult<bool> {
+        let key = normalize_account(email);
+        let hashes: Vec<String> = {
+            let guard = self.accounts.read().await;
+            match guard.get(&key) {
+                Some(acc) => {
+                    let mut hashes = vec![acc.password_hash.clone()];
+                    for (hash, protocols, active) in acc.app_passwords.values() {
+                        let scoped = match protocol {
+                            None => true,
+                            Some(proto) => proto
+                                .app_password_protocols()
+                                .iter()
+                                .any(|name| protocols.iter().any(|p| p == name)),
+                        };
+                        if *active && scoped {
+                            hashes.push(hash.clone());
+                        }
+                    }
+                    hashes
+                }
+                None => Vec::new(),
+            }
+        };
+        // Argon2 verify is CPU-heavy; keep it off the async worker threads.
+        let candidate = password.to_string();
+        Ok(tokio::task::spawn_blocking(move || {
+            if hashes.is_empty() {
+                return verify_password("", &candidate);
+            }
+            hashes.iter().any(|h| verify_password(h, &candidate))
+        })
+        .await
+        .unwrap_or(false))
+    }
 }
 
 #[async_trait]
@@ -169,18 +213,51 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
     }
 
     async fn authenticate(&self, email: &str, password: &str) -> StoreResult<bool> {
+        self.authenticate_inner(email, password, None).await
+    }
+
+    async fn authenticate_for(
+        &self,
+        email: &str,
+        password: &str,
+        protocol: Protocol,
+    ) -> StoreResult<bool> {
+        Ok(self
+            .authenticate_inner(email, password, Some(protocol))
+            .await?
+            && self.protocol_access(email, protocol).await?)
+    }
+
+    async fn upsert_app_password(
+        &self,
+        id: Uuid,
+        email: &str,
+        password_hash: &str,
+        protocols: &[String],
+        active: bool,
+    ) -> StoreResult<()> {
         let key = normalize_account(email);
-        let stored = {
-            let guard = self.accounts.read().await;
-            guard.get(&key).map(|acc| acc.password_hash.clone())
-        };
-        // Argon2 verify is CPU-heavy; keep it off the async worker threads.
-        let candidate = password.to_string();
-        Ok(tokio::task::spawn_blocking(move || {
-            verify_password(stored.as_deref().unwrap_or(""), &candidate)
-        })
-        .await
-        .unwrap_or(false))
+        let mut guard = self.accounts.write().await;
+        let acc = guard
+            .get_mut(&key)
+            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        acc.app_passwords.insert(
+            id,
+            (
+                password_hash.to_string(),
+                protocols.iter().map(|p| p.to_ascii_lowercase()).collect(),
+                active,
+            ),
+        );
+        Ok(())
+    }
+
+    async fn delete_app_password(&self, id: Uuid) -> StoreResult<()> {
+        let mut guard = self.accounts.write().await;
+        for acc in guard.values_mut() {
+            acc.app_passwords.remove(&id);
+        }
+        Ok(())
     }
 
     async fn protocol_access(&self, email: &str, protocol: Protocol) -> StoreResult<bool> {

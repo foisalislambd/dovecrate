@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::fts::FtsIndex;
-use crate::sieve::{evaluate, parse_script, SieveAction, SieveMessage, VacationTracker};
+use crate::outbound::OutboundTransport;
+use crate::sieve::{
+    evaluate, parse_script, SieveAction, SieveMessage, VacationParams, VacationTracker,
+};
 use crate::store::{AppendRequest, Flag, MailStore, MetricProtocol, MetricsRegistry, StoreError};
 use bytes::Bytes;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -30,6 +33,9 @@ pub struct LmtpConfig {
     pub max_line_bytes: usize,
     pub io_timeout: Duration,
     pub metrics: Option<Arc<MetricsRegistry>>,
+    /// Relay for Sieve-generated mail (vacation replies, redirects).
+    /// `None` = those actions cannot send and are logged as errors.
+    pub outbound: Option<Arc<dyn OutboundTransport>>,
 }
 
 impl Default for LmtpConfig {
@@ -41,6 +47,7 @@ impl Default for LmtpConfig {
             max_line_bytes: 16 * 1024,
             io_timeout: Duration::from_secs(300),
             metrics: None,
+            outbound: None,
         }
     }
 }
@@ -268,6 +275,8 @@ async fn handle_lmtp_session<S: MailStore>(
                         fts.as_deref(),
                         &vacation,
                         config.metrics.as_deref(),
+                        config.outbound.as_deref(),
+                        &config.hostname,
                         mail_from.as_deref().unwrap_or(""),
                         rcpt,
                         raw.clone(),
@@ -299,11 +308,14 @@ async fn handle_lmtp_session<S: MailStore>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deliver_to_recipient<S: MailStore>(
     store: &Arc<S>,
     fts: Option<&FtsIndex>,
     vacation: &VacationTracker,
     metrics: Option<&MetricsRegistry>,
+    outbound: Option<&dyn OutboundTransport>,
+    hostname: &str,
     envelope_sender: &str,
     raw_recipient: &str,
     raw: Bytes,
@@ -314,21 +326,28 @@ async fn deliver_to_recipient<S: MailStore>(
         return format!("550 5.1.1 <{raw_recipient}> User unknown\r\n");
     };
     let recipient = resolved_account.as_str();
-    let mut target_mailbox = subaddress_detail
+    let default_mailbox = subaddress_detail
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| "INBOX".to_string());
     let mut flags = BTreeSet::from([Flag::Recent]);
 
+    // Sieve outcome. `keep_target = None` means no local copy (pure
+    // redirect/discard); without a script the implicit keep applies.
+    let mut keep_target: Option<String> = Some(default_mailbox.clone());
+    let mut redirects: Vec<String> = Vec::new();
+    let mut vacation_params: Option<VacationParams> = None;
+    let mut sieve_msg: Option<SieveMessage> = None;
+
     if let Ok(Some(script_rec)) = store.get_active_sieve_script(recipient).await {
         if let Ok(script) = parse_script(&script_rec.source) {
-            let sieve_msg =
-                SieveMessage::from_raw(&raw).with_envelope(envelope_sender, raw_recipient);
+            let msg = SieveMessage::from_raw(&raw).with_envelope(envelope_sender, raw_recipient);
             if let Some(m) = metrics {
                 m.record_sieve_execution();
             }
-            let actions = evaluate(&script, &sieve_msg);
-            let mut explicit_folder = None;
+            let actions = evaluate(&script, &msg);
+            let mut explicit_folder: Option<String> = None;
             let mut discarded = false;
+            let mut has_delivery_action = false;
 
             for action in actions {
                 match action {
@@ -337,17 +356,26 @@ async fn deliver_to_recipient<S: MailStore>(
                     }
                     SieveAction::Discard => {
                         discarded = true;
+                        has_delivery_action = true;
                     }
                     SieveAction::FileInto(folder) => {
                         explicit_folder = Some(folder);
+                        has_delivery_action = true;
                     }
                     SieveAction::Keep => {
                         if explicit_folder.is_none() {
-                            explicit_folder = Some("INBOX".to_string());
+                            explicit_folder = Some(default_mailbox.clone());
                         }
+                        has_delivery_action = true;
                     }
                     SieveAction::Redirect(target) => {
-                        info!(%recipient, %target, "Sieve redirect triggered");
+                        has_delivery_action = true;
+                        let target = target.trim().to_ascii_lowercase();
+                        if target == recipient {
+                            warn!(%recipient, "Sieve redirect to self ignored (loop)");
+                        } else if !redirects.contains(&target) {
+                            redirects.push(target);
+                        }
                     }
                     SieveAction::AddFlags(new_flags) => {
                         for f in new_flags {
@@ -367,66 +395,229 @@ async fn deliver_to_recipient<S: MailStore>(
                         }
                     }
                     SieveAction::Vacation(params) => {
-                        let sender = if envelope_sender.is_empty() {
-                            sieve_msg.sender_address().unwrap_or_default()
-                        } else {
-                            envelope_sender.to_string()
-                        };
-                        if vacation.should_respond(recipient, &sender, &params) {
-                            info!(
-                                %recipient,
-                                %sender,
-                                subject = ?params.subject,
-                                "Sieve vacation auto-reply scheduled"
-                            );
-                        }
+                        vacation_params = Some(params);
                     }
                 }
             }
 
-            if discarded && explicit_folder.is_none() {
-                return format!("250 2.0.0 <{recipient}> Discarded by Sieve\r\n");
+            keep_target = if discarded && explicit_folder.is_none() {
+                None
+            } else if let Some(folder) = explicit_folder {
+                Some(folder)
+            } else if has_delivery_action {
+                // Redirect/discard without keep: no local copy.
+                None
+            } else {
+                Some(default_mailbox.clone())
+            };
+            sieve_msg = Some(msg);
+        }
+    }
+
+    // Local delivery first: a quota/temp failure must not leave a
+    // forwarded copy behind a bounced original.
+    let mut delivered_to: Option<String> = None;
+    if let Some(target_mailbox) = &keep_target {
+        if store.get_mailbox(recipient, target_mailbox).await.is_err() {
+            let _ = store.create_mailbox(recipient, target_mailbox, None).await;
+        }
+        match store
+            .append_message(AppendRequest {
+                account: recipient.to_string(),
+                mailbox: target_mailbox.clone(),
+                raw: raw.clone(),
+                flags,
+                internal_date: None,
+            })
+            .await
+        {
+            Ok(meta) => {
+                if let Some(m) = metrics {
+                    m.record_message_delivered();
+                }
+                if let Some(index) = fts {
+                    if let Err(err) =
+                        index.index_raw_message(recipient, meta.mailbox_id, meta.uid, &raw)
+                    {
+                        warn!(error = %err, %recipient, uid = meta.uid, "FTS indexing failed");
+                    }
+                }
+                delivered_to = Some(target_mailbox.clone());
             }
-            if let Some(folder) = explicit_folder {
-                target_mailbox = folder;
+            Err(StoreError::QuotaExceeded { .. }) => {
+                return format!("552 5.2.2 <{recipient}> Quota exceeded (OVERQUOTA)\r\n");
+            }
+            Err(err) => {
+                return format!("451 4.3.0 <{recipient}> Temporary local error: {err}\r\n");
             }
         }
     }
 
-    if store.get_mailbox(recipient, &target_mailbox).await.is_err() {
-        let _ = store.create_mailbox(recipient, &target_mailbox, None).await;
-    }
-
-    match store
-        .append_message(AppendRequest {
-            account: recipient.to_string(),
-            mailbox: target_mailbox.clone(),
-            raw: raw.clone(),
-            flags,
-            internal_date: None,
-        })
-        .await
-    {
-        Ok(meta) => {
-            if let Some(m) = metrics {
-                m.record_message_delivered();
-            }
-            if let Some(index) = fts {
-                if let Err(err) =
-                    index.index_raw_message(recipient, meta.mailbox_id, meta.uid, &raw)
-                {
-                    warn!(error = %err, %recipient, uid = meta.uid, "FTS indexing failed");
+    // Sieve redirect (mailbox forwarding renders as redirect): submit
+    // the original message to each target via the outbound relay,
+    // keeping the original envelope sender.
+    let mut redirect_failed = false;
+    for target in &redirects {
+        if let Some(transport) = outbound {
+            match transport.send(envelope_sender, target, &raw).await {
+                Ok(()) => info!(%recipient, %target, "Sieve redirect forwarded"),
+                Err(err) => {
+                    redirect_failed = true;
+                    warn!(error = %err, %recipient, %target, "Sieve redirect send failed");
                 }
             }
-            format!("250 2.0.0 <{recipient}> Delivered to {target_mailbox}\r\n")
-        }
-        Err(StoreError::QuotaExceeded { .. }) => {
-            format!("552 5.2.2 <{recipient}> Quota exceeded (OVERQUOTA)\r\n")
-        }
-        Err(err) => {
-            format!("451 4.3.0 <{recipient}> Temporary local error: {err}\r\n")
+        } else {
+            redirect_failed = true;
+            warn!(
+                %recipient, %target,
+                "Sieve redirect cannot send: no outbound relay configured (set [outbound] smtp_addr / DOVECRATE_OUTBOUND_SMTP_ADDR)"
+            );
         }
     }
+    if redirect_failed && delivered_to.is_none() {
+        // No local copy kept: temp-fail so the MTA retries instead of
+        // the forwarded mail being silently lost.
+        return format!("451 4.3.0 <{recipient}> Redirect delivery failed, retry later\r\n");
+    }
+
+    // Vacation auto-reply (RFC 5230): once per sender per :days
+    // window, never to auto-submitted/list/bulk mail or to ourselves.
+    if let (Some(params), Some(msg)) = (&vacation_params, &sieve_msg) {
+        let sender = if envelope_sender.is_empty() {
+            msg.sender_address().unwrap_or_default()
+        } else {
+            envelope_sender.to_string()
+        };
+        if vacation_reply_allowed(msg, recipient, &sender)
+            && vacation.would_respond(recipient, &sender, params)
+        {
+            if let Some(transport) = outbound {
+                let reply = build_vacation_reply(recipient, &sender, params, msg, hostname);
+                match transport.send(recipient, &sender, &reply).await {
+                    Ok(()) => {
+                        vacation.record_response(recipient, &sender, params);
+                        info!(%recipient, %sender, "Sieve vacation auto-reply sent");
+                    }
+                    Err(err) => {
+                        warn!(error = %err, %recipient, %sender, "Sieve vacation auto-reply send failed");
+                    }
+                }
+            } else {
+                warn!(
+                    %recipient, %sender,
+                    "Sieve vacation auto-reply cannot send: no outbound relay configured (set [outbound] smtp_addr / DOVECRATE_OUTBOUND_SMTP_ADDR)"
+                );
+            }
+        }
+    }
+
+    match delivered_to {
+        Some(folder) => format!("250 2.0.0 <{recipient}> Delivered to {folder}\r\n"),
+        None if !redirects.is_empty() => {
+            format!("250 2.0.0 <{recipient}> Redirected by Sieve\r\n")
+        }
+        None => format!("250 2.0.0 <{recipient}> Discarded by Sieve\r\n"),
+    }
+}
+
+/// RFC 5230 §4 loop/suppression rules for vacation replies.
+fn vacation_reply_allowed(msg: &SieveMessage, recipient: &str, sender: &str) -> bool {
+    let sender_lc = sender.trim().to_ascii_lowercase();
+    if sender_lc.is_empty() || sender_lc == recipient.to_ascii_lowercase() {
+        return false;
+    }
+    if let Some(auto) = msg.header("auto-submitted") {
+        if !auto.trim().eq_ignore_ascii_case("no") {
+            return false;
+        }
+    }
+    if msg.header("x-auto-response-suppress").is_some() || msg.header("list-id").is_some() {
+        return false;
+    }
+    if let Some(precedence) = msg.header("precedence") {
+        let p = precedence.trim().to_ascii_lowercase();
+        if matches!(p.as_str(), "bulk" | "list" | "junk") {
+            return false;
+        }
+    }
+    true
+}
+
+fn sanitize_header_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// RFC 2047 encoded-word for non-ASCII header values.
+fn encode_header_value(value: &str) -> String {
+    use base64::Engine as _;
+    let clean = sanitize_header_value(value);
+    if clean.is_ascii() {
+        return clean;
+    }
+    format!(
+        "=?UTF-8?B?{}?=",
+        base64::engine::general_purpose::STANDARD.encode(clean.as_bytes())
+    )
+}
+
+fn build_vacation_reply(
+    recipient: &str,
+    sender: &str,
+    params: &VacationParams,
+    original: &SieveMessage,
+    hostname: &str,
+) -> Vec<u8> {
+    let from = params
+        .from
+        .as_deref()
+        .map(sanitize_header_value)
+        .filter(|f| f.contains('@'))
+        .unwrap_or_else(|| recipient.to_string());
+    let subject = match params.subject.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
+            let orig = original.header("subject").unwrap_or("").trim();
+            if orig.is_empty() {
+                "Auto-reply".to_string()
+            } else if orig.to_ascii_lowercase().starts_with("re:") {
+                orig.to_string()
+            } else {
+                format!("Re: {orig}")
+            }
+        }
+    };
+    let mut out = String::new();
+    out.push_str(&format!("From: {}\r\n", sanitize_header_value(&from)));
+    out.push_str(&format!("To: {}\r\n", sanitize_header_value(sender)));
+    out.push_str(&format!("Subject: {}\r\n", encode_header_value(&subject)));
+    out.push_str(&format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
+    out.push_str(&format!(
+        "Message-ID: <{}@{}>\r\n",
+        uuid::Uuid::new_v4(),
+        sanitize_header_value(hostname)
+    ));
+    if let Some(mid) = original.header("message-id") {
+        let mid = sanitize_header_value(mid);
+        if !mid.is_empty() {
+            out.push_str(&format!("In-Reply-To: {mid}\r\nReferences: {mid}\r\n"));
+        }
+    }
+    out.push_str("Auto-Submitted: auto-replied\r\n");
+    out.push_str("Precedence: bulk\r\n");
+    out.push_str("X-Auto-Response-Suppress: All\r\n");
+    out.push_str("MIME-Version: 1.0\r\n");
+    out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+    out.push_str("\r\n");
+    for line in params.reason.replace("\r\n", "\n").split('\n') {
+        out.push_str(line.trim_end_matches('\r'));
+        out.push_str("\r\n");
+    }
+    out.into_bytes()
 }
 
 fn extract_angle_addr(raw: &str) -> String {
@@ -710,5 +901,273 @@ mod phase3_lmtp_tests {
 
         reader.get_mut().write_all(b"QUIT\r\n").await.unwrap();
         handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod vacation_redirect_tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::outbound::OutboundTransport;
+    use crate::store::{hash_password, InMemoryMailStore, MailStore, Protocol};
+
+    #[derive(Debug, Default)]
+    struct RecordingTransport {
+        sent: Mutex<Vec<(String, String, String)>>,
+    }
+
+    #[async_trait]
+    impl OutboundTransport for RecordingTransport {
+        async fn send(
+            &self,
+            envelope_from: &str,
+            recipient: &str,
+            raw: &[u8],
+        ) -> Result<(), String> {
+            self.sent.lock().unwrap().push((
+                envelope_from.to_string(),
+                recipient.to_string(),
+                String::from_utf8_lossy(raw).to_string(),
+            ));
+            Ok(())
+        }
+    }
+
+    async fn deliver(
+        addr: std::net::SocketAddr,
+        from: &str,
+        to: &str,
+        message: &str,
+    ) -> Vec<String> {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut replies = Vec::new();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        replies.push(line.clone());
+        for cmd in [
+            "LHLO mx.test\r\n".to_string(),
+            format!("MAIL FROM:<{from}>\r\n"),
+            format!("RCPT TO:<{to}>\r\n"),
+            "DATA\r\n".to_string(),
+        ] {
+            reader.get_mut().write_all(cmd.as_bytes()).await.unwrap();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line.len() >= 4 && line.as_bytes()[3] == b' ' {
+                    break;
+                }
+            }
+            replies.push(line.clone());
+        }
+        reader
+            .get_mut()
+            .write_all(message.as_bytes())
+            .await
+            .unwrap();
+        reader.get_mut().write_all(b".\r\n").await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        replies.push(line.clone());
+        reader.get_mut().write_all(b"QUIT\r\n").await.unwrap();
+        replies
+    }
+
+    #[tokio::test]
+    async fn vacation_replies_once_and_redirect_forwards() {
+        let store = Arc::new(InMemoryMailStore::new());
+        store
+            .ensure_account("alice@example.com", "secret", 1_000_000)
+            .await
+            .unwrap();
+        store
+            .put_sieve_script(
+                "alice@example.com",
+                "mailox",
+                "require [\"vacation\"];\nredirect \"alice@remote.test\";\nkeep;\nvacation :days 7 :subject \"Away\" \"Back Monday.\";\n",
+            )
+            .await
+            .unwrap();
+        store
+            .set_active_sieve_script("alice@example.com", Some("mailox"))
+            .await
+            .unwrap();
+
+        let transport = Arc::new(RecordingTransport::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = LmtpServer::new(
+            Arc::clone(&store),
+            None,
+            LmtpConfig {
+                hostname: "mail.example.com".into(),
+                outbound: Some(Arc::clone(&transport) as Arc<dyn OutboundTransport>),
+                ..LmtpConfig::default()
+            },
+        );
+        let handle = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+
+        let msg = "From: bob@remote.test\r\nTo: alice@example.com\r\nSubject: Hello\r\nMessage-ID: <m1@remote.test>\r\n\r\nHi Alice\r\n";
+        let replies = deliver(addr, "bob@remote.test", "alice@example.com", msg).await;
+        assert!(replies.last().unwrap().starts_with("250"), "{replies:?}");
+
+        // Second mail from same sender: forwarded again, but no
+        // second vacation reply within the :days window.
+        let replies = deliver(addr, "bob@remote.test", "alice@example.com", msg).await;
+        assert!(replies.last().unwrap().starts_with("250"), "{replies:?}");
+
+        // Auto-submitted mail: forwarded, never auto-replied to.
+        let auto = "From: bob@remote.test\r\nTo: alice@example.com\r\nSubject: Auto\r\nAuto-Submitted: auto-replied\r\n\r\nx\r\n";
+        let replies = deliver(addr, "carol@remote.test", "alice@example.com", auto).await;
+        assert!(replies.last().unwrap().starts_with("250"), "{replies:?}");
+
+        let sent = transport.sent.lock().unwrap().clone();
+        let forwards: Vec<_> = sent
+            .iter()
+            .filter(|(_, to, _)| to == "alice@remote.test")
+            .collect();
+        assert_eq!(forwards.len(), 3, "{sent:?}");
+        assert_eq!(forwards[0].0, "bob@remote.test");
+        let replies_sent: Vec<_> = sent
+            .iter()
+            .filter(|(_, to, _)| to == "bob@remote.test")
+            .collect();
+        assert_eq!(replies_sent.len(), 1, "{sent:?}");
+        assert_eq!(replies_sent[0].0, "alice@example.com");
+        assert!(replies_sent[0].2.contains("Subject: Away"));
+        assert!(replies_sent[0].2.contains("Auto-Submitted: auto-replied"));
+        assert!(replies_sent[0].2.contains("Back Monday."));
+        assert!(!sent.iter().any(|(_, to, _)| to == "carol@remote.test"));
+
+        // keep; kept a local copy of each message.
+        let inbox = store
+            .get_mailbox("alice@example.com", "INBOX")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_messages("alice@example.com", inbox.id)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn redirect_without_keep_keeps_no_local_copy() {
+        let store = Arc::new(InMemoryMailStore::new());
+        store
+            .ensure_account("alice@example.com", "secret", 1_000_000)
+            .await
+            .unwrap();
+        store
+            .put_sieve_script(
+                "alice@example.com",
+                "mailox",
+                "redirect \"alice@remote.test\";\n",
+            )
+            .await
+            .unwrap();
+        store
+            .set_active_sieve_script("alice@example.com", Some("mailox"))
+            .await
+            .unwrap();
+        let transport = Arc::new(RecordingTransport::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = LmtpServer::new(
+            Arc::clone(&store),
+            None,
+            LmtpConfig {
+                outbound: Some(Arc::clone(&transport) as Arc<dyn OutboundTransport>),
+                ..LmtpConfig::default()
+            },
+        );
+        let handle = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+        let replies = deliver(
+            addr,
+            "bob@remote.test",
+            "alice@example.com",
+            "From: bob@remote.test\r\nSubject: Hi\r\n\r\nbody\r\n",
+        )
+        .await;
+        assert!(
+            replies.last().unwrap().contains("Redirected"),
+            "{replies:?}"
+        );
+        assert_eq!(transport.sent.lock().unwrap().len(), 1);
+        let inbox = store
+            .get_mailbox("alice@example.com", "INBOX")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_messages("alice@example.com", inbox.id)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn app_password_authenticates_imap_and_pop3() {
+        let store = InMemoryMailStore::new();
+        store
+            .ensure_account("alice@example.com", "main-secret", 1_000_000)
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4();
+        store
+            .upsert_app_password(
+                id,
+                "alice@example.com",
+                &hash_password("app-secret-123").unwrap(),
+                &["imap".into(), "smtp".into()],
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .authenticate_for("alice@example.com", "app-secret-123", Protocol::Imap)
+            .await
+            .unwrap());
+        // imap-scoped credential also covers POP3 mail access.
+        assert!(store
+            .authenticate_for("alice@example.com", "app-secret-123", Protocol::Pop3)
+            .await
+            .unwrap());
+        assert!(!store
+            .authenticate_for("alice@example.com", "wrong", Protocol::Imap)
+            .await
+            .unwrap());
+        // Not scoped for Sieve.
+        assert!(!store
+            .authenticate_for("alice@example.com", "app-secret-123", Protocol::Sieve)
+            .await
+            .unwrap());
+        // Primary password still works everywhere.
+        assert!(store
+            .authenticate_for("alice@example.com", "main-secret", Protocol::Imap)
+            .await
+            .unwrap());
+        store.delete_app_password(id).await.unwrap();
+        assert!(!store
+            .authenticate_for("alice@example.com", "app-secret-123", Protocol::Imap)
+            .await
+            .unwrap());
     }
 }
