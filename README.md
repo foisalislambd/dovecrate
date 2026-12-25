@@ -7,75 +7,135 @@
 
 **dovecrate** is a modern, memory-safe Rust mail store and mailbox access server built with `#![forbid(unsafe_code)]`. It serves IMAP4rev2/IMAPS, POP3/POP3S, LMTP local delivery, ManageSieve filtering, JMAP over HTTP, and embedded Tantivy full-text search from a single binary backed by compressed filesystem blobs and PostgreSQL (or in-memory metadata for quick local setups).
 
-## Highlights
+## Role in the mailox suite
+
+dovecrate is the mail store of [mailox](https://github.com/foisalislambd/mailox), a self-hosted mail server suite made of five focused Rust engines. mailox is the control plane (admin panel, webmail, provisioning, TLS); dovecrate stores the mail and serves it to clients. In a mailox deployment it:
+
+- receives local deliveries from [mxwire](https://github.com/foisalislambd/mxwire) over LMTP,
+- serves mailboxes to desktop/mobile clients over IMAP and POP3, and to the mailox webmail over JMAP,
+- runs each user's Sieve filters on delivery and lets users manage them via ManageSieve,
+- is provisioned by mailox through its JMAP service-auth endpoint (see [Integration with mailox](#integration-with-mailox)).
+
+It also runs standalone with accounts declared in its config file.
+
+## Features
 
 - **Complete mailbox protocols** — IMAP4rev2/IMAPS (IDLE, CONDSTORE, QRESYNC, MOVE, SPECIAL-USE, QUOTA), POP3/POP3S, LMTP, ManageSieve (RFC 5228), and JMAP (RFC 8620/8621).
-- **Embedded full-text search** — fast, zero-dependency Tantivy indexing right inside the daemon.
-- **Compressed mail storage** — content-addressed filesystem blob store with Zstd compression and PostgreSQL metadata (plus instant in-memory mode for local development).
+- **Embedded full-text search** — Tantivy indexing inside the daemon, no external search service.
+- **Compressed mail storage** — content-addressed (SHA-256) filesystem blob store with Zstd (or gzip/none) compression; metadata in PostgreSQL with migrations run automatically on startup, or in memory for development.
+- **Per-account control** — quotas and per-protocol access toggles (IMAP, POP3, Sieve, DAV, JMAP) per account.
+- **Sieve filtering** — server-side filter scripts applied on LMTP delivery, manageable by users over ManageSieve.
+- **Observability** — HTTP health and Prometheus metrics endpoints alongside JMAP.
 
-## Quick Start
+## Quick start
 
-### 1. Install via Cargo
-
-Available on [crates.io/crates/dovecrate](https://crates.io/crates/dovecrate):
-
-```bash
-cargo install dovecrate
-```
-
-### 2. Run with Docker
+### Docker
 
 ```bash
 docker pull ghcr.io/foisalislambd/dovecrate:latest
 docker run -d --name dovecrate \
-  -p 143:143 -p 993:993 -p 110:110 -p 995:995 -p 24:24 -p 4190:4190 -p 8080:8080 \
-  -v $(pwd)/dovecrate.example.toml:/etc/dovecrate/dovecrate.toml:ro \
-  -v dovecrate_data:/var/lib/dovecrate \
-  ghcr.io/foisalislambd/dovecrate:latest
-```
-
-Check health:
-
-```bash
+  -p 143:143 -p 993:993 -p 110:110 -p 995:995 -p 4190:4190 \
+  -p 127.0.0.1:24:24 -p 127.0.0.1:8080:8080 \
+  -v $(pwd)/dovecrate.toml:/etc/dovecrate/dovecrate.toml:ro \
+  -v dovecrate-data:/var/lib/dovecrate \
+  ghcr.io/foisalislambd/dovecrate:latest serve --config /etc/dovecrate/dovecrate.toml
 curl http://localhost:8080/healthz
 ```
 
-### 3. Build from Source
+Set `[storage] data_dir = "/var/lib/dovecrate/data"` in your config so mail blobs land on the volume, point `[storage] database_url` at PostgreSQL for production, and mount your TLS certificate/key at the paths your `[tls]` section points to. LMTP (24) and the JMAP/health port (8080) are bound to localhost above on purpose — they are for your MTA and webmail, not the public internet.
+
+### Cargo
+
+Available on [crates.io/crates/dovecrate](https://crates.io/crates/dovecrate) (Rust 1.82+):
 
 ```bash
-git clone https://github.com/foisalislambd/dovecrate.git
-cd dovecrate
-cargo build --release
-./target/release/dovecrate --help
+cargo install dovecrate
+cp dovecrate.example.toml dovecrate.toml   # then edit storage, TLS, accounts
+dovecrate --config dovecrate.toml check-config
+dovecrate --config dovecrate.toml serve
 ```
 
-## Easy Usage & Configuration Guide
+## Configuration
 
-Copy the example configuration file:
+One TOML file, passed with `--config` (or the `DOVECRATE_CONFIG` environment variable). Start from [`dovecrate.example.toml`](dovecrate.example.toml), which documents every option. The main sections:
 
-```bash
-cp dovecrate.example.toml dovecrate.toml
-```
+| Section | What it controls |
+| :--- | :--- |
+| `[storage]` | `data_dir` for mail blobs, optional PostgreSQL `database_url` (omit for in-memory metadata), blob `compression` (`zstd` / `gzip` / `none`) |
+| `[tls]` | Optional PEM `cert_path` / `key_path` for STARTTLS, IMAPS and POP3S |
+| `[imap]` | `enabled`, `bind`, optional `imaps_bind`, `hostname` |
+| `[pop3]` | `enabled`, `bind`, optional `pop3s_bind`, `hostname` |
+| `[lmtp]` | `enabled`, `bind`, `hostname`, `max_message_size` |
+| `[managesieve]` | `enabled`, `bind` |
+| `[jmap]` | `enabled`, `bind`, `base_url`, optional `service_secret` for mailox provisioning (prefer the `DOVECRATE_JMAP_SERVICE_SECRET` env var) |
+| `[[accounts]]` | Standalone accounts: `email`, `password` (plaintext is hashed before storage; an Argon2id PHC string is stored as-is), `quota_bytes`, per-protocol access toggles |
 
-Minimal `dovecrate.toml`:
+Minimal example:
 
 ```toml
 [storage]
-data_dir = "./var/maildata"
-# Omit database_url for local in-memory metadata; set PostgreSQL URL for production:
-# database_url = "postgres://dovecrate:secret@localhost:5432/dovecrate"
+data_dir = "/var/lib/dovecrate/data"
+# Omit database_url for in-memory metadata (development only);
+# set a PostgreSQL URL for production:
+# database_url = "postgres://dovecrate:secret@db:5432/dovecrate"
+compression = "zstd"
 
-[listeners]
-imap_bind = "0.0.0.0:143"
+[tls]
+cert_path = "/etc/dovecrate/fullchain.pem"
+key_path = "/etc/dovecrate/privkey.pem"
+
+[imap]
+enabled = true
+bind = "0.0.0.0:143"
 imaps_bind = "0.0.0.0:993"
-pop3_bind = "0.0.0.0:110"
+hostname = "mail.example.com"
+
+[pop3]
+enabled = true
+bind = "0.0.0.0:110"
 pop3s_bind = "0.0.0.0:995"
-lmtp_bind = "0.0.0.0:24"
-managesieve_bind = "0.0.0.0:4190"
-http_bind = "0.0.0.0:8080"
+hostname = "mail.example.com"
+
+[lmtp]
+enabled = true
+bind = "127.0.0.1:24"
+hostname = "mail.example.com"
+max_message_size = 52428800
+
+[managesieve]
+enabled = true
+bind = "0.0.0.0:4190"
+
+[jmap]
+enabled = true
+bind = "127.0.0.1:8080"
+base_url = "http://127.0.0.1:8080"
 ```
 
-### Common CLI Commands
+Keep the config file `0600` if it contains account passwords or a database URL.
+
+## Ports & protocols
+
+| Port | Protocol | Purpose |
+| :--- | :--- | :--- |
+| `143` / `993` | IMAP4rev2 (STARTTLS) / IMAPS (implicit TLS) | Mailbox access |
+| `110` / `995` | POP3 (STARTTLS) / POP3S (implicit TLS) | Mailbox access |
+| `24` | LMTP | Local delivery from your MTA (keep private) |
+| `4190` | ManageSieve | User filter-script management |
+| `8080` | HTTP | JMAP API, `GET /healthz`, `GET /metrics` (keep private / behind your proxy) |
+
+## Integration with mailox
+
+In the full [mailox](https://github.com/foisalislambd/mailox) stack you normally do not configure dovecrate by hand — mailox generates its config and certificates, and provisions accounts as mailboxes are created in the panel:
+
+- **Provisioning / webmail access:** mailox talks to the JMAP endpoint with service auth — `Authorization: Bearer <secret>` plus `X-Dovecrate-Account: user@example.com` — where the secret comes from `[jmap] service_secret` or, preferably, the `DOVECRATE_JMAP_SERVICE_SECRET` environment variable (at least 16 characters). With accounts provisioned this way you can drop the `[[accounts]]` section entirely.
+- **Delivery:** mxwire delivers accepted inbound mail to dovecrate's LMTP listener; Sieve filters run at delivery time.
+- **Storage:** mailox points `[storage] database_url` at the shared PostgreSQL and `data_dir` at a persistent volume.
+- **Health:** mailox's watchdog polls `GET /healthz`.
+
+Standalone, declare `[[accounts]]` in the config and point any MTA's LMTP at port 24.
+
+## CLI
 
 ```bash
 # Validate your configuration file
@@ -88,19 +148,24 @@ dovecrate check-sieve ./filters/default.sieve
 dovecrate --config dovecrate.toml serve
 ```
 
-### Ports & Endpoints
+## Development
 
-| Port / Path | Purpose |
-| :--- | :--- |
-| `143` / `993` | IMAP4rev2 (STARTTLS) / IMAPS (implicit TLS) |
-| `110` / `995` | POP3 (STARTTLS) / POP3S (implicit TLS) |
-| `24` | LMTP local mail delivery |
-| `4190` | ManageSieve script management |
-| `8080` | JMAP API, `GET /healthz`, and `GET /metrics` |
+Requires Rust 1.82+ (see `rust-version` in `Cargo.toml`).
 
-## The Mailox Suite
+```bash
+git clone https://github.com/foisalislambd/dovecrate.git
+cd dovecrate
+cargo build --release
+cargo test --workspace --all-targets
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
 
-Mailox is built as five focused, standalone Rust engines that work seamlessly together or independently:
+`#![forbid(unsafe_code)]` is enforced. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## The mailox suite
+
+Mailox is built as five focused, standalone Rust engines that work together or independently:
 
 | Engine | Crate | Role |
 | :--- | :--- | :--- |
