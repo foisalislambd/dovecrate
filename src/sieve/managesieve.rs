@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::store::{MailStore, MetricProtocol, MetricsRegistry};
+use crate::store::{MailStore, MetricProtocol, MetricsRegistry, Protocol};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use rustls::ServerConfig;
@@ -296,7 +296,10 @@ async fn handle_session<S: MailStore>(
                         if fields.len() == 3 {
                             let user = String::from_utf8_lossy(fields[1]).into_owned();
                             let pass = String::from_utf8_lossy(fields[2]).into_owned();
-                            let auth_ok = store.authenticate(&user, &pass).await.unwrap_or(false);
+                            let auth_ok = store
+                                .authenticate_for(&user, &pass, Protocol::Sieve)
+                                .await
+                                .unwrap_or(false);
                             if let Some(m) = &config.metrics {
                                 m.record_auth(MetricProtocol::ManageSieve, auth_ok);
                             }

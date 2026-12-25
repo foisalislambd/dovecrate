@@ -43,3 +43,17 @@ base_url = "http://127.0.0.1:8080"
 email = "alice@example.com"
 password = "changeme"
 quota_bytes = 1073741824
+
+# Per-protocol toggles default to true; set false to disable for this account:
+# imap_access = true
+# pop3_access = true
+# sieve_access = true
+# dav_access = true
+# jmap_access = true
+# `password` above may instead be an Argon2id PHC string ("$argon2id$..."),
+# stored as-is. Plaintext is hashed before storage but still lives in this
+# file: keep it 0600, or provision accounts via mailox and drop [[accounts]].
+# JMAP service auth for mailox provisioning: set [jmap] service_secret in
+# config or (preferred) env DOVECRATE_JMAP_SERVICE_SECRET (>= 16 chars).
+# Callers send: Authorization: Bearer <secret>
+#               X-Dovecrate-Account: user@example.com

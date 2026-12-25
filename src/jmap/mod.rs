@@ -17,7 +17,8 @@ use async_trait::async_trait;
 use crate::fts::{FtsIndex, FtsQuery};
 use crate::store::{
     AppendRequest, BlobStore, Flag, FlagOperation, FlagUpdate, MailStore, MailboxId,
-    MemoryBlobStore, MessageMeta, MetricProtocol, MetricsRegistry, ParsedMime, StoreEvent,
+    MemoryBlobStore, MessageMeta, MetricProtocol, MetricsRegistry, ParsedMime, Protocol,
+    StoreEvent, DEFAULT_QUOTA_BYTES,
 };
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -67,6 +68,9 @@ pub struct JmapState<S: MailStore> {
     pub blobs: Arc<MemoryBlobStore>,
     pub submission_transport: Option<Arc<dyn SubmissionTransport>>,
     pub metrics: Arc<MetricsRegistry>,
+    /// Shared secret for trusted service callers (mailox provisioning).
+    /// `None`/empty disables service auth entirely.
+    pub service_secret: Option<Arc<str>>,
 }
 
 impl<S: MailStore> JmapState<S> {
@@ -79,6 +83,7 @@ impl<S: MailStore> JmapState<S> {
             blobs: Arc::new(MemoryBlobStore::new()),
             submission_transport: None,
             metrics: MetricsRegistry::new(),
+            service_secret: None,
         }
     }
 
@@ -86,6 +91,19 @@ impl<S: MailStore> JmapState<S> {
     #[must_use]
     pub fn with_submission_transport(mut self, transport: Arc<dyn SubmissionTransport>) -> Self {
         self.submission_transport = Some(transport);
+        self
+    }
+
+    /// Enables service auth: `Authorization: Bearer <secret>` plus
+    /// `X-Dovecrate-Account: user@example.com` acts as that account
+    /// (provisioning it with default mailboxes if missing), bypassing the
+    /// per-protocol toggles. Intended for mailox on the internal network;
+    /// never expose the secret to end users.
+    #[must_use]
+    pub fn with_service_secret(mut self, secret: Option<String>) -> Self {
+        self.service_secret = secret
+            .filter(|s| !s.is_empty())
+            .map(|s| Arc::from(s.as_str()));
         self
     }
 
@@ -106,6 +124,7 @@ impl<S: MailStore> Clone for JmapState<S> {
             blobs: Arc::clone(&self.blobs),
             submission_transport: self.submission_transport.clone(),
             metrics: Arc::clone(&self.metrics),
+            service_secret: self.service_secret.clone(),
         }
     }
 }
@@ -144,13 +163,61 @@ struct JmapResponse {
     session_state: String,
 }
 
-async fn authenticate_basic<S: MailStore>(store: &S, headers: &HeaderMap) -> Option<String> {
+/// Header naming the account a service-authenticated request acts as.
+pub const SERVICE_ACCOUNT_HEADER: &str = "x-dovecrate-account";
+
+fn secret_matches(expected: &str, presented: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    // Compare digests so length/content timing does not leak the secret.
+    Sha256::digest(expected.as_bytes()) == Sha256::digest(presented.as_bytes())
+}
+
+/// Authenticates a JMAP request, returning the account it acts as.
+/// Two paths: (1) mailbox Basic auth, subject to the `jmap_access` toggle;
+/// (2) service auth (`Bearer <service_secret>` + `X-Dovecrate-Account`),
+/// which provisions the account (default mailboxes incl. INBOX, unusable
+/// random password until mailox syncs the real Argon2 hash) if missing.
+async fn authenticate<S: MailStore>(state: &JmapState<S>, headers: &HeaderMap) -> Option<String> {
     let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    if let Some(presented) = auth.strip_prefix("Bearer ") {
+        let expected = state.service_secret.as_deref()?;
+        if !secret_matches(expected, presented.trim()) {
+            return None;
+        }
+        let account = headers
+            .get(SERVICE_ACCOUNT_HEADER)?
+            .to_str()
+            .ok()?
+            .trim()
+            .to_ascii_lowercase();
+        if !account.contains('@') || account.len() > 320 {
+            return None;
+        }
+        let known = state
+            .store
+            .list_accounts()
+            .await
+            .map(|list| list.iter().any(|a| a.eq_ignore_ascii_case(&account)))
+            .unwrap_or(false);
+        if !known {
+            state
+                .store
+                .ensure_account(&account, &Uuid::new_v4().to_string(), DEFAULT_QUOTA_BYTES)
+                .await
+                .ok()?;
+        }
+        return Some(account);
+    }
     let b64 = auth.strip_prefix("Basic ")?;
     let decoded = BASE64.decode(b64.trim()).ok()?;
     let pair = String::from_utf8(decoded).ok()?;
     let (user, pass) = pair.split_once(':')?;
-    if store.authenticate(user, pass).await.unwrap_or(false) {
+    if state
+        .store
+        .authenticate_for(user, pass, Protocol::Jmap)
+        .await
+        .unwrap_or(false)
+    {
         Some(user.to_ascii_lowercase())
     } else {
         None
@@ -170,7 +237,7 @@ async fn get_session<S: MailStore>(
     State(state): State<JmapState<S>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let Some(account) = authenticate_basic(&*state.store, &headers).await else {
+    let Some(account) = authenticate(&state, &headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"dovecrate JMAP\"")],
@@ -262,7 +329,7 @@ async fn post_jmap<S: MailStore>(
     Json(req): Json<JmapRequest>,
 ) -> impl IntoResponse {
     let _session_guard = state.metrics.track_session(MetricProtocol::Jmap);
-    let Some(account) = authenticate_basic(&*state.store, &headers).await else {
+    let Some(account) = authenticate(&state, &headers).await else {
         state.metrics.record_auth(MetricProtocol::Jmap, false);
         return (
             StatusCode::UNAUTHORIZED,
@@ -1540,7 +1607,7 @@ async fn upload_blob<S: MailStore>(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let Some(account) = authenticate_basic(&*state.store, &headers).await else {
+    let Some(account) = authenticate(&state, &headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"dovecrate JMAP\"")],
@@ -1585,7 +1652,7 @@ async fn download_blob<S: MailStore>(
     Path((account_id, blob_id, name)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let Some(account) = authenticate_basic(&*state.store, &headers).await else {
+    let Some(account) = authenticate(&state, &headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"dovecrate JMAP\"")],
@@ -1638,7 +1705,10 @@ async fn event_source<S: MailStore + 'static>(
     State(state): State<JmapState<S>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let Some(account) = authenticate_basic(&*state.store, &headers).await else {
+    // Subscribe before authenticating (Argon2 verify takes tens of ms):
+    // events published during auth must not be lost.
+    let rx = state.store.subscribe();
+    let Some(account) = authenticate(&state, &headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"dovecrate JMAP\"")],
@@ -1647,7 +1717,6 @@ async fn event_source<S: MailStore + 'static>(
             .into_response();
     };
 
-    let rx = state.store.subscribe();
     let account_filter = account.clone();
     let stream = BroadcastStream::new(rx).filter_map(move |ev| {
         let Ok(store_ev) = ev else {

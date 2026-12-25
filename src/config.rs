@@ -60,6 +60,11 @@ impl Config {
                 bail!("invalid bootstrap account email: {}", acc.email);
             }
         }
+        if let Some(secret) = &self.jmap.service_secret {
+            if secret.len() < 16 {
+                bail!("jmap.service_secret must be at least 16 characters");
+            }
+        }
         Ok(())
     }
 }
@@ -189,6 +194,10 @@ pub struct JmapSection {
     pub bind: SocketAddr,
     #[serde(default = "default_jmap_base_url")]
     pub base_url: String,
+    /// Shared secret for mailox service auth (Bearer + X-Dovecrate-Account).
+    /// Prefer the `DOVECRATE_JMAP_SERVICE_SECRET` env var over the config file.
+    #[serde(default)]
+    pub service_secret: Option<String>,
 }
 
 impl Default for JmapSection {
@@ -197,6 +206,7 @@ impl Default for JmapSection {
             enabled: true,
             bind: default_jmap_bind(),
             base_url: default_jmap_base_url(),
+            service_secret: None,
         }
     }
 }
@@ -204,9 +214,22 @@ impl Default for JmapSection {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BootstrapAccount {
     pub email: String,
+    /// Plaintext (Argon2id-hashed before storage; keep this file 0600) or an
+    /// existing Argon2 PHC string (`$argon2id$...`, stored as-is). Prefer
+    /// provisioning hashes via mailox/DB and removing bootstrap accounts.
     pub password: String,
     #[serde(default = "default_quota")]
     pub quota_bytes: u64,
+    #[serde(default = "default_true")]
+    pub imap_access: bool,
+    #[serde(default = "default_true")]
+    pub pop3_access: bool,
+    #[serde(default = "default_true")]
+    pub sieve_access: bool,
+    #[serde(default = "default_true")]
+    pub dav_access: bool,
+    #[serde(default = "default_true")]
+    pub jmap_access: bool,
 }
 
 fn default_true() -> bool {
@@ -264,6 +287,11 @@ mod tests {
             email: "not-an-email".into(),
             password: "x".into(),
             quota_bytes: 100,
+            imap_access: true,
+            pop3_access: true,
+            sieve_access: true,
+            dav_access: true,
+            jmap_access: true,
         });
         assert!(cfg.validate().is_err());
     }

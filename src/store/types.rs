@@ -241,3 +241,52 @@ pub struct VanishedRecord {
     pub uid: u32,
     pub modseq: u64,
 }
+
+/// Client protocol an authentication attempt is for (per-protocol access toggles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Imap,
+    Pop3,
+    Sieve,
+    Dav,
+    Jmap,
+}
+
+/// Per-protocol access toggles for an account (Mailcow `imap_access` etc.).
+/// `dav` is stored/enforced by the DAV service (davbay) via provisioning;
+/// dovecrate itself serves no DAV, but keeps the flag so mailox has one
+/// account row to sync. All default to enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAccess {
+    pub imap: bool,
+    pub pop3: bool,
+    pub sieve: bool,
+    pub dav: bool,
+    pub jmap: bool,
+}
+
+impl Default for AccountAccess {
+    fn default() -> Self {
+        Self {
+            imap: true,
+            pop3: true,
+            sieve: true,
+            dav: true,
+            jmap: true,
+        }
+    }
+}
+
+impl AccountAccess {
+    /// Whether access via `protocol` is enabled.
+    pub fn allows(self, protocol: Protocol) -> bool {
+        match protocol {
+            Protocol::Imap => self.imap,
+            Protocol::Pop3 => self.pop3,
+            Protocol::Sieve => self.sieve,
+            Protocol::Dav => self.dav,
+            Protocol::Jmap => self.jmap,
+        }
+    }
+}

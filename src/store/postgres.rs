@@ -14,11 +14,12 @@ use crate::store::error::{StoreError, StoreResult};
 use crate::store::events::{EventBus, StoreEvent};
 use crate::store::headers::{extract_body_text, parse_headers};
 use crate::store::memory::{normalize_account, normalize_mailbox_name};
+use crate::store::password::{credential_to_store, is_argon2_phc, verify_password};
 use crate::store::store::MailStore;
 use crate::store::types::{
-    AppendRequest, ConditionalStoreResult, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId,
-    MailboxStatus, MessageId, MessageMeta, ParsedHeaders, QuotaUsage, SearchQuery,
-    SieveScriptRecord, SpecialUse, StoredMessage,
+    AccountAccess, AppendRequest, ConditionalStoreResult, Flag, FlagOperation, FlagUpdate, Mailbox,
+    MailboxId, MailboxStatus, MessageId, MessageMeta, ParsedHeaders, Protocol, QuotaUsage,
+    SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage,
 };
 
 /// Production PostgreSQL `MailStore` backed by `sqlx::PgPool` and a content-addressed `BlobStore`.
@@ -55,6 +56,10 @@ impl<B: BlobStore> PgMailStore<B> {
             .execute(&self.pool)
             .await
             .map_err(|e| StoreError::Database(format!("migration 0002 failed: {e}")))?;
+        sqlx::raw_sql(include_str!("../../migrations/0003_protocol_access.sql"))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Database(format!("migration 0003 failed: {e}")))?;
         Ok(())
     }
 
@@ -177,15 +182,27 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
         quota_bytes: u64,
     ) -> StoreResult<()> {
         let key = normalize_account(email);
+        let stored_credential = credential_to_store(password)?;
         let mut tx = self.pool.begin().await?;
 
-        let existing: Option<(Uuid,)> =
-            sqlx::query_as("SELECT id FROM accounts WHERE LOWER(email) = $1")
+        let existing: Option<(Uuid, String)> =
+            sqlx::query_as("SELECT id, password_hash FROM accounts WHERE LOWER(email) = $1")
                 .bind(&key)
                 .fetch_optional(&mut *tx)
                 .await?;
 
-        let account_id = if let Some((id,)) = existing {
+        let account_id = if let Some((id, existing_hash)) = existing {
+            // Migrate legacy plaintext rows to Argon2id; never overwrite a PHC
+            // hash provisioned by mailox (password rotation happens there).
+            if !is_argon2_phc(&existing_hash) {
+                sqlx::query(
+                    "UPDATE accounts SET password_hash = $2, updated_at = NOW() WHERE id = $1",
+                )
+                .bind(id)
+                .bind(&stored_credential)
+                .execute(&mut *tx)
+                .await?;
+            }
             id
         } else {
             let id = Uuid::new_v4();
@@ -194,7 +211,7 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
             )
             .bind(id)
             .bind(&key)
-            .bind(password)
+            .bind(&stored_credential)
             .bind(quota_bytes as i64)
             .execute(&mut *tx)
             .await?;
@@ -243,7 +260,69 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
                 .bind(&key)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(row.is_some_and(|(stored, active)| active && stored == password))
+        let (stored, active) = row.unwrap_or_default();
+        // Argon2 verify is CPU-heavy; keep it off the async worker threads.
+        // Unknown/inactive accounts still run a (dummy) verify for timing.
+        let candidate = password.to_string();
+        let verified = tokio::task::spawn_blocking(move || verify_password(&stored, &candidate))
+            .await
+            .unwrap_or(false);
+        Ok(active && verified)
+    }
+
+    async fn protocol_access(&self, email: &str, protocol: Protocol) -> StoreResult<bool> {
+        Ok(self.account_access(email).await?.allows(protocol))
+    }
+
+    async fn account_access(&self, email: &str) -> StoreResult<AccountAccess> {
+        let key = normalize_account(email);
+        let row: Option<(bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
+            "SELECT active, imap_access, pop3_access, sieve_access, dav_access, jmap_access
+             FROM accounts WHERE LOWER(email) = $1",
+        )
+        .bind(&key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((active, imap, pop3, sieve, dav, jmap)) = row else {
+            return Err(StoreError::AccountNotFound(key));
+        };
+        if !active {
+            return Ok(AccountAccess {
+                imap: false,
+                pop3: false,
+                sieve: false,
+                dav: false,
+                jmap: false,
+            });
+        }
+        Ok(AccountAccess {
+            imap,
+            pop3,
+            sieve,
+            dav,
+            jmap,
+        })
+    }
+
+    async fn set_account_access(&self, email: &str, access: AccountAccess) -> StoreResult<()> {
+        let key = normalize_account(email);
+        let res = sqlx::query(
+            "UPDATE accounts SET imap_access = $2, pop3_access = $3, sieve_access = $4,
+                    dav_access = $5, jmap_access = $6, updated_at = NOW()
+             WHERE LOWER(email) = $1",
+        )
+        .bind(&key)
+        .bind(access.imap)
+        .bind(access.pop3)
+        .bind(access.sieve)
+        .bind(access.dav)
+        .bind(access.jmap)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::AccountNotFound(key));
+        }
+        Ok(())
     }
 
     async fn list_accounts(&self) -> StoreResult<Vec<String>> {
@@ -515,6 +594,16 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
         let headers = parse_headers(&req.raw);
         let headers_json = serde_json::to_value(&headers)
             .map_err(|e| StoreError::InvalidArgument(e.to_string()))?;
+        // Quota pre-check so a rejected append does not orphan a blob;
+        // the authoritative check repeats inside the transaction below.
+        let quota = self.get_quota(&key).await?;
+        if quota.used_bytes.saturating_add(size) > quota.limit_bytes {
+            return Err(StoreError::QuotaExceeded {
+                used: quota.used_bytes,
+                requested: size,
+                limit: quota.limit_bytes,
+            });
+        }
         let blob_id = self.blobs.put(req.raw).await?;
         let internal_date = req.internal_date.unwrap_or_else(Utc::now);
 
@@ -530,11 +619,11 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
         .await?
         .unwrap_or(0);
 
-        if (used_bytes as u64).saturating_add(size) > (quota_limit as u64) {
+        if (used_bytes.max(0) as u64).saturating_add(size) > (quota_limit.max(0) as u64) {
             return Err(StoreError::QuotaExceeded {
-                used: used_bytes as u64,
+                used: used_bytes.max(0) as u64,
                 requested: size,
-                limit: quota_limit as u64,
+                limit: quota_limit.max(0) as u64,
             });
         }
 
@@ -955,11 +1044,13 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
         .await?
         .unwrap_or(0);
 
-        if (used_bytes as u64).saturating_add(added_bytes as u64) > (quota_limit as u64) {
+        if (used_bytes.max(0) as u64).saturating_add(added_bytes.max(0) as u64)
+            > (quota_limit.max(0) as u64)
+        {
             return Err(StoreError::QuotaExceeded {
-                used: used_bytes as u64,
-                requested: added_bytes as u64,
-                limit: quota_limit as u64,
+                used: used_bytes.max(0) as u64,
+                requested: added_bytes.max(0) as u64,
+                limit: quota_limit.max(0) as u64,
             });
         }
 
@@ -1424,9 +1515,9 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
             return Err(StoreError::AccountNotFound(key));
         };
         Ok(QuotaUsage {
-            used_bytes: used as u64,
-            limit_bytes: limit as u64,
-            message_count: count as u64,
+            used_bytes: used.max(0) as u64,
+            limit_bytes: limit.max(0) as u64,
+            message_count: count.max(0) as u64,
         })
     }
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::store::{
     split_headers_and_body, Flag, FlagOperation, FlagUpdate, MailStore, MailboxId, MessageMeta,
-    MetricProtocol, MetricsRegistry,
+    MetricProtocol, MetricsRegistry, Protocol,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -336,7 +336,10 @@ async fn handle_pop3_session<S: MailStore>(
                     .await?;
                     continue;
                 };
-                let auth_ok = store.authenticate(&user, rest).await.unwrap_or(false);
+                let auth_ok = store
+                    .authenticate_for(&user, rest, Protocol::Pop3)
+                    .await
+                    .unwrap_or(false);
                 if let Some(m) = &config.metrics {
                     m.record_auth(MetricProtocol::Pop3, auth_ok);
                 }
@@ -407,7 +410,11 @@ async fn handle_pop3_session<S: MailStore>(
                     if fields.len() == 3 {
                         let user = String::from_utf8_lossy(fields[1]).into_owned();
                         let pass = String::from_utf8_lossy(fields[2]).into_owned();
-                        if store.authenticate(&user, &pass).await.unwrap_or(false) {
+                        if store
+                            .authenticate_for(&user, &pass, Protocol::Pop3)
+                            .await
+                            .unwrap_or(false)
+                        {
                             open_inbox(&store, &user).await.ok()
                         } else {
                             None
