@@ -184,7 +184,7 @@ impl ParsedMime {
                     None => ct.ctype().to_string(),
                 },
             );
-            let filename = extract_part_filename(part);
+            let filename = extract_part_filename(part, bounded);
             let content_id = part.content_id().map(str::to_string);
             let disposition = part.content_disposition().map(|d| d.ctype().to_string());
             attachments.push(AttachmentMeta {
@@ -316,7 +316,34 @@ impl ParsedMime {
     }
 }
 
-fn extract_part_filename(part: &mail_parser::MessagePart<'_>) -> Option<String> {
+fn extract_part_filename(part: &mail_parser::MessagePart<'_>, raw: &[u8]) -> Option<String> {
+    // Parse the part's raw headers ourselves first: mail-parser collapses
+    // `filename="ascii-fallback"; filename*=UTF-8''...` down to the plain
+    // fallback, losing the exact non-ASCII name. Our RFC 2231 decoder
+    // prefers the extended parameter.
+    if let Some(header_bytes) = raw.get(part.offset_header..part.offset_body) {
+        let header_text = String::from_utf8_lossy(header_bytes);
+        // Unfold continuation lines, then look at disposition/type params.
+        let unfolded = header_text.replace("\r\n ", " ").replace("\r\n\t", " ");
+        for (header, param) in [
+            ("content-disposition:", "filename"),
+            ("content-type:", "name"),
+        ] {
+            for line in unfolded.lines() {
+                let line = line.trim_end_matches('\r');
+                if line
+                    .get(..header.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(header))
+                {
+                    if let Some(name) = decode_rfc2231_params(line).remove(param) {
+                        if !name.is_empty() {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(name) = part.attachment_name() {
         let decoded = decode_rfc2047(name);
         if !decoded.is_empty() {

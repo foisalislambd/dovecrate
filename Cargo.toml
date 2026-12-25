@@ -1,6 +1,6 @@
 [package]
 name = "dovecrate"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 rust-version = "1.82"
 description = "Memory-safe Rust IMAP4rev2, POP3, LMTP, JMAP, Sieve, and Tantivy FTS mail store server"

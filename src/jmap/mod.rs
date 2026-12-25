@@ -20,7 +20,7 @@ use crate::store::{
     MemoryBlobStore, MessageMeta, MetricProtocol, MetricsRegistry, ParsedMime, Protocol,
     StoreEvent, DEFAULT_QUOTA_BYTES,
 };
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
@@ -36,6 +36,11 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tracing::{debug, info};
 use uuid::Uuid;
+
+/// Maximum size of a single JMAP blob upload (25 MiB); larger uploads get HTTP 413.
+pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+/// Maximum combined size of all attachments on one created email (25 MiB).
+pub const MAX_ATTACHMENT_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 
 /// JMAP capability URNs.
 pub const CAP_CORE: &str = "urn:ietf:params:jmap:core";
@@ -137,8 +142,14 @@ pub fn router<S: MailStore + 'static>(state: JmapState<S>) -> Router {
         .route("/metrics", get(get_metrics::<S>))
         .route("/.well-known/jmap", get(get_session::<S>))
         .route("/jmap", post(post_jmap::<S>))
-        .route("/jmap/upload/:account_id", post(upload_blob::<S>))
-        .route("/jmap/upload/:account_id/", post(upload_blob::<S>))
+        .route(
+            "/jmap/upload/:account_id",
+            post(upload_blob::<S>).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route(
+            "/jmap/upload/:account_id/",
+            post(upload_blob::<S>).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
         .route(
             "/jmap/download/:account_id/:blob_id/:name",
             get(download_blob::<S>),
@@ -250,7 +261,7 @@ async fn get_session<S: MailStore>(
     let body = json!({
         "capabilities": {
             CAP_CORE: {
-                "maxSizeUpload": 52_428_800,
+                "maxSizeUpload": MAX_UPLOAD_BYTES,
                 "maxConcurrentUpload": 4,
                 "maxSizeRequest": 10_485_760,
                 "maxConcurrentRequests": 8,
@@ -263,7 +274,7 @@ async fn get_session<S: MailStore>(
                 "maxMailboxesPerEmail": 1,
                 "maxMailboxDepth": 10,
                 "maxSizeMailboxName": 255,
-                "maxSizeAttachmentsPerEmail": 52_428_800,
+                "maxSizeAttachmentsPerEmail": MAX_ATTACHMENT_TOTAL_BYTES,
                 "emailQuerySortOptions": ["receivedAt", "size"],
                 "mayCreateTopLevelMailbox": true
             },
@@ -369,7 +380,14 @@ async fn post_jmap<S: MailStore>(
             ),
             "Email/set" => (
                 "Email/set".to_string(),
-                handle_email_set(&*state.store, state.fts.as_deref(), &account, &args).await,
+                handle_email_set(
+                    &*state.store,
+                    state.fts.as_deref(),
+                    &state.blobs,
+                    &account,
+                    &args,
+                )
+                .await,
             ),
             "Email/changes" => (
                 "Email/changes".to_string(),
@@ -404,6 +422,7 @@ async fn post_jmap<S: MailStore>(
                 handle_email_submission_set(
                     &*state.store,
                     state.submission_transport.as_deref(),
+                    &state.blobs,
                     &account,
                     &args,
                 )
@@ -820,6 +839,7 @@ async fn handle_email_get<S: MailStore>(store: &S, account: &str, args: &Value) 
 async fn handle_email_set<S: MailStore>(
     store: &S,
     fts: Option<&FtsIndex>,
+    blobs: &MemoryBlobStore,
     account: &str,
     args: &Value,
 ) -> Value {
@@ -833,32 +853,6 @@ async fn handle_email_set<S: MailStore>(
 
     if let Some(create_map) = args.get("create").and_then(Value::as_object) {
         for (client_id, spec) in create_map {
-            let subject = spec
-                .get("subject")
-                .and_then(Value::as_str)
-                .unwrap_or("(no subject)");
-            let from = spec
-                .get("from")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|v| v.get("email"))
-                .and_then(Value::as_str)
-                .unwrap_or(account);
-            let to = spec
-                .get("to")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|v| v.get("email"))
-                .and_then(Value::as_str)
-                .unwrap_or(account);
-            let body_text = spec
-                .get("bodyValues")
-                .and_then(Value::as_object)
-                .and_then(|bv| bv.values().next())
-                .and_then(|v| v.get("value"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-
             let target_mb_name = if let Some(mb_ids) =
                 spec.get("mailboxIds").and_then(Value::as_object)
             {
@@ -883,11 +877,14 @@ async fn handle_email_set<S: MailStore>(
                 }
             }
 
-            let raw = Bytes::from(format!(
-                "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMessage-ID: <{}@dovecrate.local>\r\nDate: {}\r\n\r\n{body_text}\r\n",
-                Uuid::new_v4(),
-                Utc::now().to_rfc2822()
-            ));
+            let raw = match build_raw_email(store, blobs, account, spec).await {
+                Ok(raw) => raw,
+                Err(err) => {
+                    // e.g. blobNotFound / attachments too large: create nothing.
+                    not_created.insert(client_id.clone(), err);
+                    continue;
+                }
+            };
 
             match store
                 .append_message(AppendRequest {
@@ -1066,6 +1063,669 @@ async fn handle_email_set<S: MailStore>(
     })
 }
 
+/// One attachment referenced by an `Email/set` create spec, before its bytes
+/// are fetched from the blob store.
+#[derive(Debug, Clone)]
+struct AttachmentRef {
+    blob_id: String,
+    name: Option<String>,
+    content_type: Option<String>,
+    disposition: Option<String>,
+    cid: Option<String>,
+}
+
+/// An attachment with its bytes resolved, ready to embed in the MIME message.
+#[derive(Debug)]
+struct OutgoingAttachment {
+    name: String,
+    content_type: String,
+    disposition: String,
+    cid: Option<String>,
+    data: Bytes,
+}
+
+/// Builds a complete RFC 5322 / MIME message from an `Email/set` create spec.
+///
+/// Honours all `from`/`to`/`cc`/`replyTo` addresses (with display names),
+/// a non-ASCII subject (RFC 2047), `inReplyTo`/`references`, `sentAt`,
+/// text and HTML bodies, and attachments referenced either through the
+/// `attachments` array or through `bodyStructure` sub-parts carrying a
+/// `blobId`. Attachment bytes come from the upload blob store, or — for a
+/// `"{message_id}:att-N"` blobId, as handed out by `Email/get` — from that
+/// message in the same account, so forwarding keeps its attachments.
+///
+/// `bcc` is deliberately not written as a header: the stored raw message is
+/// what `EmailSubmission/set` hands to the transport, and a `Bcc:` header
+/// would leak blind recipients. Envelope recipients carry them instead.
+///
+/// On error returns the JMAP `SetError` object for `notCreated`; nothing is
+/// stored in that case (no partial message).
+async fn build_raw_email<S: MailStore>(
+    store: &S,
+    blobs: &MemoryBlobStore,
+    account: &str,
+    spec: &Value,
+) -> Result<Bytes, Value> {
+    // Resolve attachment bytes first: a missing/oversized blob must abort
+    // the create before anything is stored.
+    let mut attachments: Vec<OutgoingAttachment> = Vec::new();
+    let mut total_attachment_bytes: usize = 0;
+    for att_ref in collect_attachment_refs(spec) {
+        let Some((data, _)) = resolve_blob_bytes(store, blobs, account, &att_ref.blob_id).await
+        else {
+            return Err(json!({
+                "type": "blobNotFound",
+                "description": format!("attachment blob not found: {}", att_ref.blob_id)
+            }));
+        };
+        total_attachment_bytes = total_attachment_bytes.saturating_add(data.len());
+        if total_attachment_bytes > MAX_ATTACHMENT_TOTAL_BYTES {
+            return Err(json!({
+                "type": "invalidProperties",
+                "description": format!(
+                    "attachments too large: combined size exceeds the maximum of {} bytes (25 MiB)",
+                    MAX_ATTACHMENT_TOTAL_BYTES
+                )
+            }));
+        }
+        let disposition = match att_ref.disposition.as_deref() {
+            Some(d) if d.eq_ignore_ascii_case("inline") => "inline".to_string(),
+            _ => "attachment".to_string(),
+        };
+        attachments.push(OutgoingAttachment {
+            name: sanitize_filename(att_ref.name.as_deref().unwrap_or("attachment")),
+            content_type: sanitize_content_type(att_ref.content_type.as_deref()),
+            disposition,
+            cid: att_ref.cid.as_deref().and_then(normalize_msg_id),
+            data,
+        });
+    }
+
+    let from = parse_addresses(spec, "from");
+    let from = if from.is_empty() {
+        vec![(None, account.to_string())]
+    } else {
+        from
+    };
+    let to = parse_addresses(spec, "to");
+    let to = if to.is_empty() {
+        vec![(None, account.to_string())]
+    } else {
+        to
+    };
+    let cc = parse_addresses(spec, "cc");
+    let reply_to = parse_addresses(spec, "replyTo");
+
+    let subject = spec
+        .get("subject")
+        .and_then(Value::as_str)
+        .unwrap_or("(no subject)");
+    let date = spec
+        .get("sentAt")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map_or_else(|| Utc::now().to_rfc2822(), |dt| dt.to_rfc2822());
+    let message_id = msg_id_list(spec, "messageId")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            let domain = from
+                .first()
+                .and_then(|(_, email)| email.split_once('@').map(|(_, d)| d.to_string()))
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "dovecrate.local".to_string());
+            format!("<{}@{}>", Uuid::new_v4(), domain)
+        });
+    let in_reply_to = msg_id_list(spec, "inReplyTo");
+    let mut references = msg_id_list(spec, "references");
+    if references.is_empty() {
+        references.clone_from(&in_reply_to);
+    }
+
+    let (text_body, html_body) = extract_bodies(spec);
+
+    let mut raw = String::new();
+    raw.push_str(&format!("From: {}\r\n", format_address_list(&from)));
+    raw.push_str(&format!("To: {}\r\n", format_address_list(&to)));
+    if !cc.is_empty() {
+        raw.push_str(&format!("Cc: {}\r\n", format_address_list(&cc)));
+    }
+    if !reply_to.is_empty() {
+        raw.push_str(&format!("Reply-To: {}\r\n", format_address_list(&reply_to)));
+    }
+    raw.push_str(&format!("Subject: {}\r\n", encode_header_text(subject)));
+    raw.push_str(&format!("Date: {date}\r\n"));
+    raw.push_str(&format!("Message-ID: {message_id}\r\n"));
+    if let Some(first) = in_reply_to.first() {
+        raw.push_str(&format!("In-Reply-To: {first}\r\n"));
+    }
+    if !references.is_empty() {
+        raw.push_str(&format!("References: {}\r\n", references.join(" ")));
+    }
+    raw.push_str("MIME-Version: 1.0\r\n");
+
+    // The body entity: a text part, or multipart/alternative when HTML is
+    // present alongside (or instead of) the text body.
+    let body_entity = match &html_body {
+        Some(html) => {
+            let alt_boundary = format!("=_dovecrate_alt_{}", Uuid::new_v4().simple());
+            format!(
+                "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n\
+                 --{alt_boundary}\r\n{}\r\n\
+                 --{alt_boundary}\r\n{}\r\n\
+                 --{alt_boundary}--",
+                text_part("text/plain", &text_body),
+                text_part("text/html", html)
+            )
+        }
+        None => text_part("text/plain", &text_body),
+    };
+
+    if attachments.is_empty() {
+        raw.push_str(&body_entity);
+        raw.push_str("\r\n");
+    } else {
+        let boundary = loop {
+            let candidate = format!("=_dovecrate_{}", Uuid::new_v4().simple());
+            if !text_body.contains(&candidate)
+                && html_body.as_deref().is_none_or(|h| !h.contains(&candidate))
+            {
+                break candidate;
+            }
+        };
+        raw.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+        ));
+        raw.push_str(&format!("--{boundary}\r\n{body_entity}\r\n"));
+        for att in &attachments {
+            raw.push_str(&format!("--{boundary}\r\n"));
+            raw.push_str(&format!(
+                "Content-Type: {}; {}\r\n",
+                att.content_type,
+                filename_params("name", &att.name)
+            ));
+            raw.push_str(&format!(
+                "Content-Disposition: {}; {}\r\n",
+                att.disposition,
+                filename_params("filename", &att.name)
+            ));
+            if let Some(cid) = &att.cid {
+                raw.push_str(&format!("Content-ID: {cid}\r\n"));
+            }
+            raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            raw.push_str(&base64_wrap(&att.data));
+            raw.push_str("\r\n");
+        }
+        raw.push_str(&format!("--{boundary}--\r\n"));
+    }
+
+    Ok(Bytes::from(raw))
+}
+
+/// Collects attachment references from `spec.attachments[]` and from
+/// `spec.bodyStructure` sub-parts carrying a `blobId` (the text/HTML body
+/// parts are skipped). The same blob listed in both places is kept once.
+fn collect_attachment_refs(spec: &Value) -> Vec<AttachmentRef> {
+    fn walk_body_structure(part: &Value, out: &mut Vec<AttachmentRef>) {
+        let part_type = part
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let disposition = part.get("disposition").and_then(Value::as_str);
+        let is_body_text = matches!(part_type.as_str(), "text/plain" | "text/html")
+            && !disposition.is_some_and(|d| d.eq_ignore_ascii_case("attachment"));
+        if !is_body_text {
+            if let Some(blob_id) = part.get("blobId").and_then(Value::as_str) {
+                out.push(AttachmentRef {
+                    blob_id: blob_id.to_string(),
+                    name: part
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    content_type: part
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    disposition: disposition.map(ToString::to_string),
+                    cid: part
+                        .get("cid")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                });
+            }
+        }
+        if let Some(sub_parts) = part.get("subParts").and_then(Value::as_array) {
+            for sub in sub_parts {
+                walk_body_structure(sub, out);
+            }
+        }
+    }
+
+    let mut refs: Vec<AttachmentRef> = Vec::new();
+    if let Some(structure) = spec.get("bodyStructure") {
+        walk_body_structure(structure, &mut refs);
+    }
+    if let Some(list) = spec.get("attachments").and_then(Value::as_array) {
+        for att in list {
+            let Some(blob_id) = att.get("blobId").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = att.get("name").and_then(Value::as_str);
+            // Skip duplicates of a bodyStructure part (same blob, and the
+            // name is absent or identical); the same file attached twice
+            // under different names is kept twice.
+            let duplicate = refs.iter().any(|r| {
+                r.blob_id == blob_id
+                    && (name.is_none() || r.name.is_none() || r.name.as_deref() == name)
+            });
+            if duplicate {
+                continue;
+            }
+            refs.push(AttachmentRef {
+                blob_id: blob_id.to_string(),
+                name: name.map(ToString::to_string),
+                content_type: att
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                disposition: att
+                    .get("disposition")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                cid: att
+                    .get("cid")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            });
+        }
+    }
+    refs
+}
+
+/// Picks the text and HTML bodies out of `bodyValues`, using `bodyStructure`
+/// part types when present and the conventional `text`/`html` partIds
+/// otherwise. Falls back to the first body value as plain text (the previous
+/// behaviour for specs without a body structure).
+fn extract_bodies(spec: &Value) -> (String, Option<String>) {
+    fn walk(part: &Value, out: &mut Vec<(String, String)>) {
+        if let (Some(part_id), Some(part_type)) = (
+            part.get("partId").and_then(Value::as_str),
+            part.get("type").and_then(Value::as_str),
+        ) {
+            out.push((part_id.to_string(), part_type.to_ascii_lowercase()));
+        }
+        if let Some(sub_parts) = part.get("subParts").and_then(Value::as_array) {
+            for sub in sub_parts {
+                walk(sub, out);
+            }
+        }
+    }
+    let values: Vec<(String, String)> = spec
+        .get("bodyValues")
+        .and_then(Value::as_object)
+        .map(|bv| {
+            bv.iter()
+                .filter_map(|(part_id, v)| {
+                    v.get("value")
+                        .and_then(Value::as_str)
+                        .map(|value| (part_id.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let by_part_id = |part_id: &str| {
+        values
+            .iter()
+            .find(|(id, _)| id == part_id)
+            .map(|(_, v)| v.clone())
+    };
+
+    let mut typed_part_ids: Vec<(String, String)> = Vec::new();
+    if let Some(structure) = spec.get("bodyStructure") {
+        walk(structure, &mut typed_part_ids);
+    }
+    let by_type = |wanted: &str| {
+        typed_part_ids
+            .iter()
+            .find(|(_, t)| t == wanted)
+            .and_then(|(part_id, _)| by_part_id(part_id))
+    };
+
+    let html = by_type("text/html").or_else(|| by_part_id("html"));
+    let text = by_type("text/plain")
+        .or_else(|| by_part_id("text"))
+        .or_else(|| {
+            if html.is_none() {
+                values.first().map(|(_, v)| v.clone())
+            } else {
+                None
+            }
+        });
+    match (text, html) {
+        (Some(text), html) => (text, html),
+        (None, Some(html)) => (crate::store::strip_html_tags(&html), Some(html)),
+        (None, None) => (String::new(), None),
+    }
+}
+
+/// Resolves a blobId to bytes (and a content type when known): first the
+/// upload blob store, then a `"{message_id}:att-N"` attachment reference into
+/// a message owned by `account`, then a bare message id (whole raw message).
+async fn resolve_blob_bytes<S: MailStore>(
+    store: &S,
+    blobs: &MemoryBlobStore,
+    account: &str,
+    blob_id: &str,
+) -> Option<(Bytes, Option<String>)> {
+    if let Ok(data) = blobs.get(blob_id).await {
+        return Some((data, None));
+    }
+    if blob_id.contains(':') {
+        return extract_message_attachment(store, account, blob_id)
+            .await
+            .map(|(bytes, content_type)| (bytes, Some(content_type)));
+    }
+    if let Ok(uuid) = Uuid::parse_str(blob_id) {
+        if let Ok(msg) = store.get_message_by_id(account, uuid).await {
+            return Some((msg.body, Some("message/rfc822".to_string())));
+        }
+    }
+    None
+}
+
+/// Extracts the Nth attachment (`att-N`, 1-based, matching the partIds
+/// `format_jmap_email` hands out) from a stored message of `account`.
+/// Returns the decoded bytes and the part's content type.
+async fn extract_message_attachment<S: MailStore>(
+    store: &S,
+    account: &str,
+    blob_id: &str,
+) -> Option<(Bytes, String)> {
+    use mail_parser::MimeHeaders as _;
+
+    let (message_id, part_id) = blob_id.split_once(':')?;
+    let index: usize = part_id.strip_prefix("att-")?.parse().ok()?;
+    if index == 0 {
+        return None;
+    }
+    let uuid = Uuid::parse_str(message_id).ok()?;
+    let stored = store.get_message_by_id(account, uuid).await.ok()?;
+    let parsed = mail_parser::MessageParser::default().parse(&*stored.body)?;
+    let part = parsed.attachments().nth(index - 1)?;
+    let content_type = part.content_type().map_or_else(
+        || "application/octet-stream".to_string(),
+        |ct| match ct.subtype() {
+            Some(sub) => format!("{}/{}", ct.ctype(), sub),
+            None => ct.ctype().to_string(),
+        },
+    );
+    Some((
+        Bytes::copy_from_slice(part.contents()),
+        sanitize_content_type(Some(&content_type)),
+    ))
+}
+
+/// Parses a JMAP address array (`[{name, email}, ...]`), dropping entries
+/// whose email is empty or contains whitespace / header-breaking characters.
+fn parse_addresses(spec: &Value, key: &str) -> Vec<(Option<String>, String)> {
+    spec.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let email = v.get("email").and_then(Value::as_str)?.trim();
+                    if email.is_empty()
+                        || email
+                            .chars()
+                            .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '"' | ','))
+                    {
+                        return None;
+                    }
+                    let name = v
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(ToString::to_string);
+                    Some((name, email.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn format_address_list(addresses: &[(Option<String>, String)]) -> String {
+    let formatted: Vec<String> = addresses
+        .iter()
+        .map(|(name, email)| match name {
+            Some(name) if name.is_ascii() && !name.chars().any(|c| matches!(c, '"' | '\\')) => {
+                // Quote display names containing specials; leave plain
+                // names bare.
+                if name.chars().any(|c| {
+                    matches!(
+                        c,
+                        '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | ',' | '.'
+                    )
+                }) {
+                    format!("\"{name}\" <{email}>")
+                } else {
+                    format!("{name} <{email}>")
+                }
+            }
+            Some(name) if name.is_ascii() => {
+                let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\" <{email}>")
+            }
+            Some(name) => format!("{} <{email}>", encode_header_text(name)),
+            None => email.clone(),
+        })
+        .collect();
+    // Fold long address lists at commas (CRLF + WSP).
+    let mut out = String::new();
+    let mut line_len = 0usize;
+    for (i, addr) in formatted.iter().enumerate() {
+        if i > 0 {
+            if line_len + 2 + addr.len() > 76 {
+                out.push_str(",\r\n ");
+                line_len = 1;
+            } else {
+                out.push_str(", ");
+                line_len += 2;
+            }
+        }
+        out.push_str(addr);
+        line_len += addr.len();
+    }
+    out
+}
+
+/// Strips CR/LF (header injection) and encodes non-ASCII text as RFC 2047
+/// UTF-8 encoded-words, chunked so each word stays within 75 characters.
+fn encode_header_text(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect();
+    let clean = clean.trim();
+    if clean.is_ascii() {
+        return clean.to_string();
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut chunk = String::new();
+    for ch in clean.chars() {
+        // 45 bytes -> 60 base64 chars + 12 wrapper chars = 72 <= 75.
+        if chunk.len() + ch.len_utf8() > 45 && !chunk.is_empty() {
+            words.push(format!("=?UTF-8?B?{}?=", BASE64.encode(chunk.as_bytes())));
+            chunk = String::new();
+        }
+        chunk.push(ch);
+    }
+    if !chunk.is_empty() {
+        words.push(format!("=?UTF-8?B?{}?=", BASE64.encode(chunk.as_bytes())));
+    }
+    words.join("\r\n ")
+}
+
+/// Normalizes a message-id-ish value to `<...>` form, or `None` if it
+/// contains characters that cannot appear in a header.
+fn normalize_msg_id(raw: &str) -> Option<String> {
+    let inner = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    if inner.is_empty()
+        || inner
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
+    {
+        return None;
+    }
+    Some(format!("<{inner}>"))
+}
+
+/// Reads a JMAP message-id property, which may be a string or an array of
+/// strings (ids without angle brackets per RFC 8621).
+fn msg_id_list(spec: &Value, key: &str) -> Vec<String> {
+    match spec.get(key) {
+        Some(Value::String(s)) => normalize_msg_id(s).into_iter().collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(normalize_msg_id)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Validates a `type/subtype` content type, falling back to
+/// `application/octet-stream` for anything malformed or header-unsafe.
+fn sanitize_content_type(raw: Option<&str>) -> String {
+    let fallback = "application/octet-stream".to_string();
+    let Some(raw) = raw else { return fallback };
+    let main = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let Some((top, sub)) = main.split_once('/') else {
+        return fallback;
+    };
+    let valid_token = |t: &str| {
+        !t.is_empty()
+            && t.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '!' | '#' | '$' | '&' | '-' | '^' | '_' | '.' | '+')
+            })
+    };
+    if valid_token(top) && valid_token(sub) {
+        main
+    } else {
+        fallback
+    }
+}
+
+/// Makes a filename safe for a quoted header parameter / download
+/// disposition: drops any directory part and control characters.
+fn sanitize_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "attachment".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Renders `param="ascii"` plus, for non-ASCII names, an RFC 2231
+/// `param*=UTF-8''percent-encoded` carrying the exact filename.
+fn filename_params(param: &str, filename: &str) -> String {
+    let ascii_fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_control() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let quoted = ascii_fallback.replace('\\', "\\\\").replace('"', "\\\"");
+    if filename.is_ascii() {
+        format!("{param}=\"{quoted}\"")
+    } else {
+        format!(
+            "{param}=\"{quoted}\"; {param}*=UTF-8''{}",
+            rfc2231_encode(filename)
+        )
+    }
+}
+
+/// RFC 2231 attr-char percent-encoding of a filename's UTF-8 bytes.
+fn rfc2231_encode(value: &str) -> String {
+    let mut out = String::new();
+    for &b in value.as_bytes() {
+        let attr_char = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if attr_char {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Base64-encodes data wrapped at 76 columns with CRLF (RFC 2045).
+fn base64_wrap(data: &[u8]) -> String {
+    let encoded = BASE64.encode(data);
+    let mut out = String::with_capacity(encoded.len() + encoded.len() / 76 * 2);
+    let mut rest = encoded.as_str();
+    while rest.len() > 76 {
+        let (line, tail) = rest.split_at(76);
+        out.push_str(line);
+        out.push_str("\r\n");
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Renders one `text/plain` / `text/html` MIME entity (headers + body, no
+/// trailing CRLF). ASCII bodies stay readable 7bit; anything else (or very
+/// long lines) is base64 so the stored message is always transfer-safe.
+fn text_part(content_type: &str, body: &str) -> String {
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let seven_bit_safe = normalized.is_ascii()
+        && normalized
+            .lines()
+            .all(|line| line.len() <= 900 && !line.ends_with([' ', '\t']));
+    if seven_bit_safe {
+        let crlf = normalized.replace('\n', "\r\n");
+        let crlf = crlf.trim_end_matches("\r\n");
+        format!(
+            "Content-Type: {content_type}; charset=utf-8\r\n\
+             Content-Transfer-Encoding: 7bit\r\n\r\n{crlf}"
+        )
+    } else {
+        format!(
+            "Content-Type: {content_type}; charset=utf-8\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}",
+            base64_wrap(normalized.as_bytes())
+        )
+    }
+}
+
 async fn handle_email_changes<S: MailStore>(store: &S, account: &str, args: &Value) -> Value {
     let since_str = args
         .get("sinceState")
@@ -1146,6 +1806,7 @@ async fn handle_thread_get<S: MailStore>(store: &S, account: &str, args: &Value)
 async fn handle_email_submission_set<S: MailStore>(
     store: &S,
     transport: Option<&dyn SubmissionTransport>,
+    blobs: &MemoryBlobStore,
     account: &str,
     args: &Value,
 ) -> Value {
@@ -1235,10 +1896,11 @@ async fn handle_email_submission_set<S: MailStore>(
             let clean_id = k.trim_start_matches('#');
             update_map.insert(clean_id.to_string(), v.clone());
         }
-        let _ = handle_email_set(store, None, account, &json!({"update": update_map})).await;
+        let _ = handle_email_set(store, None, blobs, account, &json!({"update": update_map})).await;
     }
     if let Some(on_destroy) = args.get("onSuccessDestroyEmail").and_then(Value::as_array) {
-        let _ = handle_email_set(store, None, account, &json!({"destroy": on_destroy})).await;
+        let _ =
+            handle_email_set(store, None, blobs, account, &json!({"destroy": on_destroy})).await;
     }
 
     let new_state = compute_account_state(store, account).await.to_string();
@@ -1284,6 +1946,7 @@ fn format_jmap_email(meta: &MessageMeta, raw: &[u8]) -> Value {
         .map(|a| {
             json!({
                 "partId": a.part_id,
+                "blobId": format!("{}:{}", meta.id, a.part_id),
                 "name": a.filename,
                 "type": a.content_type,
                 "size": a.size_bytes,
@@ -1621,6 +2284,19 @@ async fn upload_blob<S: MailStore>(
         )
             .into_response();
     }
+    // The route's DefaultBodyLimit already rejects bodies over the cap with
+    // 413 before they are buffered; keep the explicit check as a backstop.
+    if body.len() > MAX_UPLOAD_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "detail": format!(
+                    "Upload too large: maximum size is {MAX_UPLOAD_BYTES} bytes (25 MiB)"
+                )
+            })),
+        )
+            .into_response();
+    }
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -1666,20 +2342,18 @@ async fn download_blob<S: MailStore>(
         )
             .into_response();
     }
-    let bytes = if let Ok(data) = state.blobs.get(&blob_id).await {
-        data
-    } else if let Ok(uuid) = Uuid::parse_str(&blob_id) {
-        match state.store.get_message_by_id(&account, uuid).await {
-            Ok(msg) => msg.body,
-            Err(_) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({"detail": "Blob not found"})),
-                )
-                    .into_response();
-            }
-        }
+    // A "{message_id}:att-N" blobId (as handed out in Email/get
+    // attachments) downloads that attachment part with its own content
+    // type; uploaded blobs and whole messages keep working as before.
+    let resolved = if blob_id.contains(':') {
+        extract_message_attachment(&*state.store, &account, &blob_id).await
     } else {
+        // Uploaded blobs / whole messages: content type as before.
+        resolve_blob_bytes(&*state.store, &state.blobs, &account, &blob_id)
+            .await
+            .map(|(bytes, _)| (bytes, "application/octet-stream".to_string()))
+    };
+    let Some((bytes, content_type)) = resolved else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"detail": "Blob not found"})),
@@ -1687,11 +2361,14 @@ async fn download_blob<S: MailStore>(
             .into_response();
     };
 
-    let disp = format!("attachment; filename=\"{name}\"");
+    let disp = format!(
+        "attachment; {}",
+        filename_params("filename", &sanitize_filename(&name))
+    );
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_TYPE, content_type),
             (header::CONTENT_DISPOSITION, disp),
         ],
         bytes,
@@ -2152,5 +2829,341 @@ mod phase3_jmap_tests {
             text.contains("event: state") && text.contains("StateChange"),
             "sse: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod attachment_mime_tests {
+    use std::sync::Arc;
+
+    use crate::store::{InMemoryMailStore, MailStore, DEFAULT_QUOTA_BYTES};
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn post_jmap(app: &Router, auth: &str, req: &Value) -> Value {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jmap")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn upload(app: &Router, auth: &str, data: Vec<u8>, content_type: &str) -> String {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jmap/upload/alice@example.com/")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Body::from(data))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        json["blobId"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn email_set_create_with_attachment_cc_and_download_round_trip() {
+        let store = Arc::new(InMemoryMailStore::new());
+        store
+            .ensure_account("alice@example.com", "secret", DEFAULT_QUOTA_BYTES)
+            .await
+            .unwrap();
+        let drafts = store
+            .get_mailbox("alice@example.com", "Drafts")
+            .await
+            .unwrap();
+        let app = router(JmapState::new(
+            Arc::clone(&store),
+            None,
+            "https://mail.example.com",
+        ));
+        let auth = format!("Basic {}", BASE64.encode("alice@example.com:secret"));
+
+        // Binary PDF-ish payload (every byte value, twice) must survive intact.
+        let mut pdf: Vec<u8> = b"%PDF-1.4\n".to_vec();
+        pdf.extend((0u8..=255).cycle().take(512));
+        pdf.extend_from_slice(b"\n%%EOF\n");
+        let blob_id = upload(&app, &auth, pdf.clone(), "application/pdf").await;
+
+        let create_req = json!({
+            "using": [CAP_CORE, CAP_MAIL, CAP_SUBMISSION],
+            "methodCalls": [["Email/set", {
+                "accountId": "alice@example.com",
+                "create": {"e1": {
+                    "mailboxIds": { drafts.id.to_string(): true },
+                    "keywords": {"$draft": true},
+                    "from": [{"name": "আলিস", "email": "alice@example.com"}],
+                    "to": [
+                        {"name": "Bob", "email": "bob@example.com"},
+                        {"email": "carol@example.com"}
+                    ],
+                    "cc": [
+                        {"email": "dave@example.com"},
+                        {"name": "Erin", "email": "erin@example.com"}
+                    ],
+                    "bcc": [{"email": "frank@example.com"}],
+                    "subject": "রিপোর্ট তৈরি",
+                    "inReplyTo": ["parent@example.com"],
+                    "references": ["root@example.com", "parent@example.com"],
+                    "bodyValues": {"text": {"value": "Hello,\nattached is the report.\nধন্যবাদ"}},
+                    "attachments": [{
+                        "blobId": blob_id,
+                        "name": "report.pdf",
+                        "type": "application/pdf"
+                    }]
+                }}
+            }, "c1"]]
+        });
+        let resp = post_jmap(&app, &auth, &create_req).await;
+        let created = &resp["methodResponses"][0][1]["created"]["e1"];
+        let email_id = created["id"].as_str().unwrap_or_else(|| {
+            panic!(
+                "create failed: {}",
+                resp["methodResponses"][0][1]["notCreated"]
+            )
+        });
+        let email_uuid = Uuid::parse_str(email_id).unwrap();
+
+        // The stored raw message parses back with everything intact.
+        let stored = store
+            .get_message_by_id("alice@example.com", email_uuid)
+            .await
+            .unwrap();
+        let raw = String::from_utf8_lossy(&stored.body);
+        assert!(raw.contains("multipart/mixed"), "raw: {raw}");
+        assert!(raw.contains("MIME-Version: 1.0"), "raw: {raw}");
+        assert!(
+            raw.contains("In-Reply-To: <parent@example.com>"),
+            "raw: {raw}"
+        );
+        assert!(
+            raw.contains("References: <root@example.com> <parent@example.com>"),
+            "raw: {raw}"
+        );
+        // Bcc must not leak into the stored/sent raw message.
+        assert!(!raw.contains("frank@example.com"), "raw: {raw}");
+
+        let parsed = ParsedMime::parse(&stored.body);
+        assert_eq!(parsed.subject, "রিপোর্ট তৈরি");
+        assert_eq!(parsed.from[0].email, "alice@example.com");
+        assert_eq!(parsed.from[0].name.as_deref(), Some("আলিস"));
+        let to: Vec<&str> = parsed.to.iter().map(|a| a.email.as_str()).collect();
+        assert_eq!(to, ["bob@example.com", "carol@example.com"]);
+        let cc: Vec<&str> = parsed.cc.iter().map(|a| a.email.as_str()).collect();
+        assert_eq!(cc, ["dave@example.com", "erin@example.com"]);
+        assert!(parsed
+            .text_body
+            .as_deref()
+            .unwrap_or_default()
+            .contains("attached is the report."));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(
+            parsed.attachments[0].filename.as_deref(),
+            Some("report.pdf")
+        );
+        assert_eq!(parsed.attachments[0].content_type, "application/pdf");
+        assert_eq!(parsed.attachments[0].size_bytes, pdf.len());
+
+        // Email/get hands out a downloadable attachment blobId.
+        let get_req = json!({
+            "using": [CAP_CORE, CAP_MAIL],
+            "methodCalls": [["Email/get", {
+                "accountId": "alice@example.com",
+                "ids": [email_id]
+            }, "g1"]]
+        });
+        let get_resp = post_jmap(&app, &auth, &get_req).await;
+        let email = &get_resp["methodResponses"][0][1]["list"][0];
+        assert_eq!(email["hasAttachment"], true);
+        let att_blob_id = email["attachments"][0]["blobId"].as_str().unwrap();
+        assert_eq!(att_blob_id, format!("{email_id}:att-1"));
+        assert_eq!(email["attachments"][0]["name"], "report.pdf");
+        assert_eq!(email["attachments"][0]["size"], pdf.len());
+
+        // Downloading that blobId returns the exact uploaded bytes.
+        let dl_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/jmap/download/alice@example.com/{}/report.pdf",
+                        att_blob_id.replace(':', "%3A")
+                    ))
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            dl_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pdf")
+        );
+        assert!(dl_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .contains("filename=\"report.pdf\""));
+        let dl_bytes = axum::body::to_bytes(dl_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(dl_bytes.as_ref(), pdf.as_slice());
+    }
+
+    #[tokio::test]
+    async fn email_set_create_body_structure_attachment_and_missing_blob() {
+        let store = Arc::new(InMemoryMailStore::new());
+        store
+            .ensure_account("alice@example.com", "secret", DEFAULT_QUOTA_BYTES)
+            .await
+            .unwrap();
+        let app = router(JmapState::new(
+            Arc::clone(&store),
+            None,
+            "https://mail.example.com",
+        ));
+        let auth = format!("Basic {}", BASE64.encode("alice@example.com:secret"));
+
+        let blob_id = upload(
+            &app,
+            &auth,
+            b"plain attachment bytes".to_vec(),
+            "text/plain",
+        )
+        .await;
+
+        // Attachment referenced only via bodyStructure subParts (with a
+        // non-ASCII filename), text body via its partId.
+        let req = json!({
+            "using": [CAP_CORE, CAP_MAIL],
+            "methodCalls": [["Email/set", {
+                "accountId": "alice@example.com",
+                "create": {
+                    "good": {
+                        "from": [{"email": "alice@example.com"}],
+                        "to": [{"email": "bob@example.com"}],
+                        "subject": "structure",
+                        "bodyStructure": {
+                            "type": "multipart/mixed",
+                            "subParts": [
+                                {"partId": "t", "type": "text/plain"},
+                                {
+                                    "partId": "a",
+                                    "blobId": blob_id,
+                                    "name": "নোট.txt",
+                                    "type": "text/plain",
+                                    "disposition": "attachment"
+                                }
+                            ]
+                        },
+                        "bodyValues": {"t": {"value": "see attached"}}
+                    },
+                    "bad": {
+                        "from": [{"email": "alice@example.com"}],
+                        "to": [{"email": "bob@example.com"}],
+                        "subject": "missing blob",
+                        "bodyValues": {"text": {"value": "nope"}},
+                        "attachments": [{
+                            "blobId": "0000000000000000000000000000000000000000000000000000000000000000",
+                            "name": "ghost.bin",
+                            "type": "application/octet-stream"
+                        }]
+                    }
+                }
+            }, "c1"]]
+        });
+        let resp = post_jmap(&app, &auth, &req).await;
+        let result = &resp["methodResponses"][0][1];
+        let good_id = result["created"]["good"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("bodyStructure create failed: {}", result["notCreated"]));
+        assert_eq!(result["notCreated"]["bad"]["type"], "blobNotFound");
+        assert!(result["created"].get("bad").is_none());
+
+        let stored = store
+            .get_message_by_id("alice@example.com", Uuid::parse_str(good_id).unwrap())
+            .await
+            .unwrap();
+        let parsed = ParsedMime::parse(&stored.body);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename.as_deref(), Some("নোট.txt"));
+        assert_eq!(
+            parsed.attachments[0].size_bytes,
+            b"plain attachment bytes".len()
+        );
+        assert!(parsed
+            .text_body
+            .as_deref()
+            .unwrap_or_default()
+            .contains("see attached"));
+
+        // The failed create stored nothing: only the good draft exists.
+        let drafts = store
+            .get_mailbox("alice@example.com", "Drafts")
+            .await
+            .unwrap();
+        let messages = store
+            .list_messages("alice@example.com", drafts.id)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_over_25_mib_is_rejected_with_413() {
+        let store = Arc::new(InMemoryMailStore::new());
+        store
+            .ensure_account("alice@example.com", "secret", DEFAULT_QUOTA_BYTES)
+            .await
+            .unwrap();
+        let app = router(JmapState::new(
+            Arc::clone(&store),
+            None,
+            "https://mail.example.com",
+        ));
+        let auth = format!("Basic {}", BASE64.encode("alice@example.com:secret"));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jmap/upload/alice@example.com/")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(vec![0u8; MAX_UPLOAD_BYTES + 1]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
