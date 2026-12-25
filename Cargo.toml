@@ -48,6 +48,7 @@ struct_excessive_bools = "allow"
 
 [dependencies]
 anyhow = "1"
+argon2 = "0.5"
 async-trait = "0.1"
 axum = "0.7"
 base64 = "0.22"

@@ -8,6 +8,7 @@ mod headers;
 mod memory;
 mod metrics;
 mod mime;
+mod password;
 mod postgres;
 #[allow(clippy::module_inception)]
 mod store;
@@ -30,6 +31,7 @@ pub use mime::{
     extract_header_fields, extract_mime_part, strip_html_tags, AttachmentMeta, EmailAddress,
     ParsedMime,
 };
+pub use password::{credential_to_store, hash_password, is_argon2_phc, verify_password};
 pub use postgres::PgMailStore;
 pub use store::MailStore;
 pub use tls::{
@@ -37,7 +39,7 @@ pub use tls::{
     load_tls_server_config_from_pem,
 };
 pub use types::{
-    AppendRequest, ConditionalStoreResult, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId,
-    MailboxStatus, MessageId, MessageMeta, ParsedHeaders, QuotaUsage, SearchQuery,
-    SieveScriptRecord, SpecialUse, StoredMessage, VanishedRecord,
+    AccountAccess, AppendRequest, ConditionalStoreResult, Flag, FlagOperation, FlagUpdate, Mailbox,
+    MailboxId, MailboxStatus, MessageId, MessageMeta, ParsedHeaders, Protocol, QuotaUsage,
+    SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage, VanishedRecord,
 };

@@ -6,8 +6,9 @@ use crate::store::acl::{AclEntry, AclRights};
 use crate::store::error::StoreResult;
 use crate::store::events::StoreEvent;
 use crate::store::types::{
-    AppendRequest, ConditionalStoreResult, FlagUpdate, Mailbox, MailboxId, MailboxStatus,
-    MessageId, MessageMeta, QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage,
+    AccountAccess, AppendRequest, ConditionalStoreResult, FlagUpdate, Mailbox, MailboxId,
+    MailboxStatus, MessageId, MessageMeta, Protocol, QuotaUsage, SearchQuery, SieveScriptRecord,
+    SpecialUse, StoredMessage,
 };
 
 /// Core async storage abstraction implemented by in-memory and PostgreSQL backends.
@@ -17,6 +18,11 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
     fn subscribe(&self) -> broadcast::Receiver<StoreEvent>;
 
     /// Creates an account (with default mailboxes) if it does not already exist.
+    /// `password` may be plaintext (hashed with Argon2id before storage; this is
+    /// the `[[accounts]]` config path) or an existing Argon2 PHC string (stored
+    /// as-is; the mailox provisioning path). Plaintext is never persisted. If the
+    /// account exists with a legacy non-PHC stored value, it is migrated to a
+    /// hash of `password`; an existing PHC hash is left untouched.
     async fn ensure_account(
         &self,
         email: &str,
@@ -24,8 +30,41 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
         quota_bytes: u64,
     ) -> StoreResult<()>;
 
-    /// Verifies credentials for IMAP / POP3 / `ManageSieve` / JMAP authentication.
+    /// Verifies credentials against the stored Argon2 PHC hash (active accounts
+    /// only; no per-protocol check). Prefer `authenticate_for` at protocol edges.
     async fn authenticate(&self, email: &str, password: &str) -> StoreResult<bool>;
+
+    /// Like `authenticate`, plus the account's per-protocol access toggle.
+    async fn authenticate_for(
+        &self,
+        email: &str,
+        password: &str,
+        protocol: Protocol,
+    ) -> StoreResult<bool> {
+        Ok(self.authenticate(email, password).await?
+            && self.protocol_access(email, protocol).await?)
+    }
+
+    /// Whether an existing, active account may use `protocol`
+    /// (for token auth paths such as XOAUTH2 that verify credentials elsewhere).
+    async fn protocol_access(&self, email: &str, protocol: Protocol) -> StoreResult<bool> {
+        let _ = (email, protocol);
+        Ok(true)
+    }
+
+    /// Returns the per-protocol access toggles for an account.
+    async fn account_access(&self, email: &str) -> StoreResult<AccountAccess> {
+        let _ = email;
+        Ok(AccountAccess::default())
+    }
+
+    /// Replaces the per-protocol access toggles for an account.
+    async fn set_account_access(&self, email: &str, access: AccountAccess) -> StoreResult<()> {
+        let _ = (email, access);
+        Err(crate::store::error::StoreError::InvalidArgument(
+            "per-protocol access toggles not supported by this store".into(),
+        ))
+    }
 
     /// Lists all accounts currently registered in the store.
     async fn list_accounts(&self) -> StoreResult<Vec<String>>;

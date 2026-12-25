@@ -14,7 +14,8 @@ use dovecrate::lmtp::{LmtpConfig, LmtpServer};
 use dovecrate::pop3::{Pop3Config, Pop3Server};
 use dovecrate::sieve::{parse_script, ManageSieveConfig, ManageSieveServer};
 use dovecrate::store::{
-    load_tls_server_config, FsBlobStore, InMemoryMailStore, MailStore, MetricsRegistry, PgMailStore,
+    load_tls_server_config, AccountAccess, FsBlobStore, InMemoryMailStore, MailStore,
+    MetricsRegistry, PgMailStore,
 };
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
@@ -132,6 +133,19 @@ async fn serve_with_store<S: MailStore + 'static>(
             .ensure_account(&acc.email, &acc.password, acc.quota_bytes)
             .await
             .with_context(|| format!("failed to ensure bootstrap account {}", acc.email))?;
+        store
+            .set_account_access(
+                &acc.email,
+                AccountAccess {
+                    imap: acc.imap_access,
+                    pop3: acc.pop3_access,
+                    sieve: acc.sieve_access,
+                    dav: acc.dav_access,
+                    jmap: acc.jmap_access,
+                },
+            )
+            .await
+            .with_context(|| format!("failed to set access toggles for {}", acc.email))?;
         info!(email = %acc.email, "Ensured bootstrap account");
     }
 
@@ -277,7 +291,13 @@ async fn serve_with_store<S: MailStore + 'static>(
                 Some(Arc::clone(&fts)),
                 cfg.jmap.base_url.clone(),
             )
-            .with_metrics(Arc::clone(&metrics)),
+            .with_metrics(Arc::clone(&metrics))
+            .with_service_secret(
+                std::env::var("DOVECRATE_JMAP_SERVICE_SECRET")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| cfg.jmap.service_secret.clone()),
+            ),
         );
         let token = shutdown.clone();
         info!(addr = %cfg.jmap.bind, "JMAP HTTP server listening");

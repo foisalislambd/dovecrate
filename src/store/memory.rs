@@ -12,11 +12,12 @@ use crate::store::blob::{BlobStore, MemoryBlobStore};
 use crate::store::error::{StoreError, StoreResult};
 use crate::store::events::{EventBus, StoreEvent};
 use crate::store::headers::{extract_body_text, parse_headers};
+use crate::store::password::{credential_to_store, is_argon2_phc, verify_password};
 use crate::store::store::MailStore;
 use crate::store::types::{
-    AppendRequest, ConditionalStoreResult, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId,
-    MailboxStatus, MessageId, MessageMeta, QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse,
-    StoredMessage,
+    AccountAccess, AppendRequest, ConditionalStoreResult, Flag, FlagOperation, FlagUpdate, Mailbox,
+    MailboxId, MailboxStatus, MessageId, MessageMeta, Protocol, QuotaUsage, SearchQuery,
+    SieveScriptRecord, SpecialUse, StoredMessage,
 };
 
 /// Default mailbox quota: 1 GiB.
@@ -24,7 +25,9 @@ pub const DEFAULT_QUOTA_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug)]
 struct AccountState {
-    password: String,
+    /// Argon2id PHC string; never plaintext.
+    password_hash: String,
+    access: AccountAccess,
     quota_limit_bytes: u64,
     used_bytes: u64,
     message_count: u64,
@@ -39,7 +42,8 @@ struct AccountState {
 impl AccountState {
     fn new(email: &str, password: &str, quota_limit_bytes: u64) -> Self {
         let mut state = Self {
-            password: password.to_string(),
+            password_hash: password.to_string(),
+            access: AccountAccess::default(),
             quota_limit_bytes,
             used_bytes: 0,
             message_count: 0,
@@ -147,17 +151,63 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         quota_bytes: u64,
     ) -> StoreResult<()> {
         let key = normalize_account(email);
+        let stored = credential_to_store(password)?;
         let mut guard = self.accounts.write().await;
-        guard
-            .entry(key.clone())
-            .or_insert_with(|| AccountState::new(&key, password, quota_bytes));
+        match guard.get_mut(&key) {
+            // Migrate a legacy non-PHC stored value; never overwrite a PHC hash
+            // (it may have been provisioned/rotated outside the bootstrap config).
+            Some(acc) => {
+                if !is_argon2_phc(&acc.password_hash) {
+                    acc.password_hash = stored;
+                }
+            }
+            None => {
+                guard.insert(key.clone(), AccountState::new(&key, &stored, quota_bytes));
+            }
+        }
         Ok(())
     }
 
     async fn authenticate(&self, email: &str, password: &str) -> StoreResult<bool> {
         let key = normalize_account(email);
+        let stored = {
+            let guard = self.accounts.read().await;
+            guard.get(&key).map(|acc| acc.password_hash.clone())
+        };
+        // Argon2 verify is CPU-heavy; keep it off the async worker threads.
+        let candidate = password.to_string();
+        Ok(tokio::task::spawn_blocking(move || {
+            verify_password(stored.as_deref().unwrap_or(""), &candidate)
+        })
+        .await
+        .unwrap_or(false))
+    }
+
+    async fn protocol_access(&self, email: &str, protocol: Protocol) -> StoreResult<bool> {
+        let key = normalize_account(email);
         let guard = self.accounts.read().await;
-        Ok(guard.get(&key).is_some_and(|acc| acc.password == password))
+        Ok(guard
+            .get(&key)
+            .is_some_and(|acc| acc.access.allows(protocol)))
+    }
+
+    async fn account_access(&self, email: &str) -> StoreResult<AccountAccess> {
+        let key = normalize_account(email);
+        let guard = self.accounts.read().await;
+        guard
+            .get(&key)
+            .map(|acc| acc.access)
+            .ok_or(StoreError::AccountNotFound(key))
+    }
+
+    async fn set_account_access(&self, email: &str, access: AccountAccess) -> StoreResult<()> {
+        let key = normalize_account(email);
+        let mut guard = self.accounts.write().await;
+        let acc = guard
+            .get_mut(&key)
+            .ok_or(StoreError::AccountNotFound(key))?;
+        acc.access = access;
+        Ok(())
     }
 
     async fn list_accounts(&self) -> StoreResult<Vec<String>> {
@@ -394,6 +444,21 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         let mb_name = normalize_mailbox_name(&req.mailbox);
         let size = req.raw.len() as u64;
         let headers = parse_headers(&req.raw);
+        // Quota pre-check so a rejected append does not orphan a blob;
+        // the authoritative check repeats under the write lock below.
+        {
+            let guard = self.accounts.read().await;
+            let acc = guard
+                .get(&key)
+                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+            if acc.used_bytes.saturating_add(size) > acc.quota_limit_bytes {
+                return Err(StoreError::QuotaExceeded {
+                    used: acc.used_bytes,
+                    requested: size,
+                    limit: acc.quota_limit_bytes,
+                });
+            }
+        }
         let blob_id = self.blobs.put(req.raw).await?;
 
         let (meta, exists) = {

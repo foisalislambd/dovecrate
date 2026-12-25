@@ -10,7 +10,7 @@ use crate::sieve::{ImapSieveCause, ImapSieveEngine, ImapSieveEvent};
 use crate::store::{
     extract_header_fields, extract_mime_part, split_headers_and_body, AclRight, AppendRequest,
     Flag, FlagOperation, FlagUpdate, MailStore, MailboxId, MessageMeta, MetricProtocol,
-    MetricsRegistry, ParsedMime, StoreEvent, ALL_STANDARD_RIGHTS,
+    MetricsRegistry, ParsedMime, Protocol, StoreEvent, ALL_STANDARD_RIGHTS,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -363,7 +363,7 @@ pub async fn handle_imap_session<S: MailStore>(
                     continue;
                 }
                 if store
-                    .authenticate(&args[0], &args[1])
+                    .authenticate_for(&args[0], &args[1], Protocol::Imap)
                     .await
                     .unwrap_or(false)
                 {
@@ -415,7 +415,11 @@ pub async fn handle_imap_session<S: MailStore>(
                         if fields.len() == 3 {
                             let user = String::from_utf8_lossy(fields[1]).into_owned();
                             let pass = String::from_utf8_lossy(fields[2]).into_owned();
-                            if store.authenticate(&user, &pass).await.unwrap_or(false) {
+                            if store
+                                .authenticate_for(&user, &pass, Protocol::Imap)
+                                .await
+                                .unwrap_or(false)
+                            {
                                 Some(user.to_ascii_lowercase())
                             } else {
                                 None
@@ -426,6 +430,10 @@ pub async fn handle_imap_session<S: MailStore>(
                     } else if let Some((user, token)) = parse_xoauth2_payload(&decoded) {
                         if let Some(verifier) = &config.oauth2_verifier {
                             if verifier.verify(&user, &token).await
+                                && store
+                                    .protocol_access(&user, Protocol::Imap)
+                                    .await
+                                    .unwrap_or(false)
                                 && store.get_mailbox(&user, "INBOX").await.is_ok()
                             {
                                 Some(user.to_ascii_lowercase())
