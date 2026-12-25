@@ -12,6 +12,7 @@ keywords = ["imap", "pop3", "lmtp", "jmap", "sieve"]
 categories = ["network-programming", "email"]
 exclude = [
     "target/*",
+    "dist/*",
     ".github/*",
     "Dockerfile",
 ]

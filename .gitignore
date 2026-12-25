@@ -8,3 +8,4 @@ data/
 *.log
 reference/
 tools/__pycache__/
+/dist/
