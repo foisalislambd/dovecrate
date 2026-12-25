@@ -197,8 +197,7 @@ async fn authenticate<S: MailStore>(state: &JmapState<S>, headers: &HeaderMap) -
             .store
             .list_accounts()
             .await
-            .map(|list| list.iter().any(|a| a.eq_ignore_ascii_case(&account)))
-            .unwrap_or(false);
+            .is_ok_and(|list| list.iter().any(|a| a.eq_ignore_ascii_case(&account)));
         if !known {
             state
                 .store

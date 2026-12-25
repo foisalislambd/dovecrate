@@ -5,7 +5,10 @@ no-default-features = false
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 is the latest release and marked unmaintained with no safe upgrade; direct + sqlx dependency, migration tracked separately" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 is the latest release and marked unmaintained with no safe upgrade; only PEM parsing of operator-supplied certs/keys" },
+]
 
 [licenses]
 allow = [
