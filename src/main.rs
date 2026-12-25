@@ -244,25 +244,36 @@ async fn serve_with_store<S: MailStore + 'static>(
         }
     }
 
-    if cfg.lmtp.enabled {
-        let listener = TcpListener::bind(cfg.lmtp.bind).await?;
-        let outbound_addr = std::env::var("DOVECRATE_OUTBOUND_SMTP_ADDR")
+    // One outbound SMTP relay, shared by LMTP Sieve actions
+    // (vacation/redirect) and JMAP EmailSubmission/set (webmail
+    // send). Built regardless of which of those servers is enabled.
+    let outbound_relay: Option<Arc<SmtpRelayTransport>> =
+        std::env::var("DOVECRATE_OUTBOUND_SMTP_ADDR")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| cfg.outbound.smtp_addr.clone());
-        let outbound = outbound_addr.map(|addr| {
-            info!(relay = %addr, "Sieve vacation/redirect mail will relay via SMTP");
-            Arc::new(SmtpRelayTransport::new(
-                addr,
-                cfg.outbound
-                    .helo_domain
-                    .clone()
-                    .unwrap_or_else(|| cfg.lmtp.hostname.clone()),
-            )) as Arc<dyn dovecrate::outbound::OutboundTransport>
-        });
-        if outbound.is_none() {
-            warn!("no outbound SMTP relay configured: Sieve vacation replies and redirects cannot send (set DOVECRATE_OUTBOUND_SMTP_ADDR or [outbound] smtp_addr)");
-        }
+            .or_else(|| cfg.outbound.smtp_addr.clone())
+            .map(|addr| {
+                info!(
+                    relay = %addr,
+                    "Outbound mail (Sieve vacation/redirect, JMAP submission) will relay via SMTP"
+                );
+                Arc::new(SmtpRelayTransport::new(
+                    addr,
+                    cfg.outbound
+                        .helo_domain
+                        .clone()
+                        .unwrap_or_else(|| cfg.lmtp.hostname.clone()),
+                ))
+            });
+    if outbound_relay.is_none() {
+        warn!("no outbound SMTP relay configured: Sieve vacation replies/redirects and JMAP EmailSubmission/set cannot send (set DOVECRATE_OUTBOUND_SMTP_ADDR or [outbound] smtp_addr)");
+    }
+
+    if cfg.lmtp.enabled {
+        let listener = TcpListener::bind(cfg.lmtp.bind).await?;
+        let outbound = outbound_relay
+            .clone()
+            .map(|relay| relay as Arc<dyn dovecrate::outbound::OutboundTransport>);
         let server = LmtpServer::new(
             Arc::clone(&store),
             Some(Arc::clone(&fts)),
@@ -304,20 +315,30 @@ async fn serve_with_store<S: MailStore + 'static>(
 
     if cfg.jmap.enabled {
         let listener = TcpListener::bind(cfg.jmap.bind).await?;
-        let app = dovecrate::jmap::router(
-            dovecrate::jmap::JmapState::new(
-                Arc::clone(&store),
-                Some(Arc::clone(&fts)),
-                cfg.jmap.base_url.clone(),
-            )
-            .with_metrics(Arc::clone(&metrics))
-            .with_service_secret(
-                std::env::var("DOVECRATE_JMAP_SERVICE_SECRET")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| cfg.jmap.service_secret.clone()),
-            ),
+        let mut jmap_state = dovecrate::jmap::JmapState::new(
+            Arc::clone(&store),
+            Some(Arc::clone(&fts)),
+            cfg.jmap.base_url.clone(),
+        )
+        .with_metrics(Arc::clone(&metrics))
+        .with_service_secret(
+            std::env::var("DOVECRATE_JMAP_SERVICE_SECRET")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| cfg.jmap.service_secret.clone()),
         );
+        if let Some(relay) = &outbound_relay {
+            info!(
+                relay = %relay.addr,
+                "JMAP EmailSubmission/set will relay via SMTP"
+            );
+            jmap_state = jmap_state.with_submission_transport(
+                Arc::clone(relay) as Arc<dyn dovecrate::jmap::SubmissionTransport>
+            );
+        } else {
+            warn!("JMAP is enabled but no outbound SMTP relay is configured: EmailSubmission/set will fail with cannotSend and webmail-sent mail will NOT be delivered (set DOVECRATE_OUTBOUND_SMTP_ADDR or [outbound] smtp_addr)");
+        }
+        let app = dovecrate::jmap::router(jmap_state);
         let token = shutdown.clone();
         info!(addr = %cfg.jmap.bind, "JMAP HTTP server listening");
         handles.push(tokio::spawn(async move {

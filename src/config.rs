@@ -213,7 +213,8 @@ impl Default for JmapSection {
     }
 }
 
-/// Relay for Sieve-generated mail (vacation replies, redirects).
+/// Relay for outbound mail: Sieve-generated mail (vacation replies,
+/// redirects) and JMAP `EmailSubmission/set` (webmail send).
 /// In the mailox stack this is mxwire on the internal network, which
 /// relay-authorizes dovecrate via `trusted_relay_networks`.
 #[derive(Debug, Clone, Default, Deserialize)]
