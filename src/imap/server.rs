@@ -35,7 +35,7 @@ use crate::imap::parser::{
     split_imap_args,
 };
 
-const BASE_CAPABILITIES: &str = "IMAP4rev1 IMAP4rev2 AUTH=PLAIN AUTH=XOAUTH2 IDLE UIDPLUS MOVE NAMESPACE CONDSTORE QRESYNC ACL QUOTA ESEARCH SORT THREAD=REFERENCES THREAD=ORDEREDSUBJECT ENABLE ID UNSELECT LITERAL+ SPECIAL-USE LIST-EXTENDED LIST-STATUS";
+const BASE_CAPABILITIES: &str = "IMAP4rev1 IMAP4rev2 AUTH=PLAIN AUTH=XOAUTH2 IDLE UIDPLUS MOVE NAMESPACE CONDSTORE QRESYNC ACL QUOTA ESEARCH SORT THREAD=REFERENCES THREAD=ORDEREDSUBJECT ENABLE ID UNSELECT LITERAL+ SPECIAL-USE CREATE-SPECIAL-USE LIST-EXTENDED LIST-STATUS";
 
 /// Configuration for `ImapServer`.
 #[derive(Debug, Clone)]
@@ -192,6 +192,21 @@ struct SessionState {
     is_tls: bool,
     condstore_enabled: bool,
     qresync_enabled: bool,
+}
+
+/// Parses the RFC 6154 `USE` parameter of CREATE, e.g.
+/// `CREATE "Sent Items" (USE (\Sent))`. Returns the first known
+/// special-use attribute, if any.
+fn parse_create_use(args_raw: &str) -> Option<crate::store::SpecialUse> {
+    let upper = args_raw.to_ascii_uppercase();
+    let use_pos = upper.find("(USE")? + 1;
+    let rest = &args_raw[use_pos + 3..];
+    for token in rest.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+        if let Some(su) = crate::store::SpecialUse::from_imap_attribute(token) {
+            return Some(su);
+        }
+    }
+    None
 }
 
 fn capabilities_str(config: &ImapConfig, is_tls: bool) -> String {
@@ -849,7 +864,9 @@ pub async fn handle_imap_session<S: MailStore>(
                     write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
                     continue;
                 }
-                match store.create_mailbox(account, &args[0], None).await {
+                // RFC 6154 CREATE-SPECIAL-USE: CREATE name (USE (\Sent))
+                let special_use = parse_create_use(args_raw);
+                match store.create_mailbox(account, &args[0], special_use).await {
                     Ok(_) => {
                         let resp = format!("{tag} OK CREATE completed\r\n");
                         write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;

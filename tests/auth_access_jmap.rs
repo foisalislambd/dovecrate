@@ -90,6 +90,7 @@ async fn per_protocol_toggles_gate_authentication() {
                 sieve: true,
                 dav: false,
                 jmap: false,
+                eas: false,
             },
         )
         .await
@@ -101,7 +102,8 @@ async fn per_protocol_toggles_gate_authentication() {
             pop3: false,
             sieve: true,
             dav: false,
-            jmap: false
+            jmap: false,
+            eas: false
         }
     );
     for proto in [

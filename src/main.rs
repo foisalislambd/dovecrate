@@ -143,6 +143,7 @@ async fn serve_with_store<S: MailStore + 'static>(
                     sieve: acc.sieve_access,
                     dav: acc.dav_access,
                     jmap: acc.jmap_access,
+                    eas: acc.imap_access,
                 },
             )
             .await
@@ -313,7 +314,7 @@ async fn serve_with_store<S: MailStore + 'static>(
         }));
     }
 
-    if cfg.jmap.enabled {
+    if cfg.jmap.enabled || cfg.activesync.enabled {
         let listener = TcpListener::bind(cfg.jmap.bind).await?;
         let mut jmap_state = dovecrate::jmap::JmapState::new(
             Arc::clone(&store),
@@ -338,9 +339,28 @@ async fn serve_with_store<S: MailStore + 'static>(
         } else {
             warn!("JMAP is enabled but no outbound SMTP relay is configured: EmailSubmission/set will fail with cannotSend and webmail-sent mail will NOT be delivered (set DOVECRATE_OUTBOUND_SMTP_ADDR or [outbound] smtp_addr)");
         }
-        let app = dovecrate::jmap::router(jmap_state);
+        let mut app = if cfg.jmap.enabled {
+            dovecrate::jmap::router(jmap_state)
+        } else {
+            axum::Router::new()
+        };
+        if cfg.activesync.enabled {
+            let eas_state = dovecrate::activesync::ActiveSyncState::new(Arc::clone(&store))
+                .with_metrics(Arc::clone(&metrics))
+                .with_public_url(
+                    std::env::var("DOVECRATE_ACTIVESYNC_PUBLIC_URL")
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| cfg.activesync.public_url.clone()),
+                )
+                .with_submission_transport(outbound_relay.as_ref().map(|relay| {
+                    Arc::clone(relay) as Arc<dyn dovecrate::jmap::SubmissionTransport>
+                }));
+            app = app.merge(dovecrate::activesync::router(eas_state));
+            info!("ActiveSync + Autodiscover enabled on the HTTP listener");
+        }
         let token = shutdown.clone();
-        info!(addr = %cfg.jmap.bind, "JMAP HTTP server listening");
+        info!(addr = %cfg.jmap.bind, "JMAP/ActiveSync HTTP server listening");
         handles.push(tokio::spawn(async move {
             let res = axum::serve(listener, app)
                 .with_graceful_shutdown(async move { token.cancelled().await })

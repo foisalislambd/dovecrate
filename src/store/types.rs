@@ -25,6 +25,47 @@ pub enum SpecialUse {
 }
 
 impl SpecialUse {
+    /// Canonical special-use mailboxes every account must have, in
+    /// creation order: `(mailbox name, special use)`. `INBOX` carries
+    /// the JMAP `inbox` role; the rest map to RFC 6154 LIST attributes
+    /// and JMAP roles of the same name. Auto-created for new accounts
+    /// and backfilled for existing accounts that lack any of them
+    /// (see `MailStore::ensure_special_mailboxes`).
+    pub const DEFAULTS: [(&'static str, Self); 6] = [
+        ("INBOX", Self::Inbox),
+        ("Sent", Self::Sent),
+        ("Drafts", Self::Drafts),
+        ("Trash", Self::Trash),
+        ("Junk", Self::Junk),
+        ("Archive", Self::Archive),
+    ];
+
+    /// Parses an RFC 8621 JMAP mailbox role name.
+    pub fn from_jmap_role(role: &str) -> Option<Self> {
+        match role {
+            "inbox" => Some(Self::Inbox),
+            "sent" => Some(Self::Sent),
+            "drafts" => Some(Self::Drafts),
+            "trash" => Some(Self::Trash),
+            "junk" => Some(Self::Junk),
+            "archive" => Some(Self::Archive),
+            _ => None,
+        }
+    }
+
+    /// Parses an RFC 6154 IMAP special-use attribute (e.g. `\\Sent`,
+    /// case-insensitive, backslash optional).
+    pub fn from_imap_attribute(attr: &str) -> Option<Self> {
+        match attr.trim_start_matches('\\').to_ascii_lowercase().as_str() {
+            "sent" => Some(Self::Sent),
+            "drafts" => Some(Self::Drafts),
+            "trash" => Some(Self::Trash),
+            "junk" => Some(Self::Junk),
+            "archive" => Some(Self::Archive),
+            _ => None,
+        }
+    }
+
     /// Returns the RFC 6154 IMAP LIST attribute string (e.g. `Sent`).
     pub fn imap_attribute(self) -> Option<&'static str> {
         match self {
@@ -210,7 +251,7 @@ pub struct SearchQuery {
 }
 
 /// Account storage quota usage and limit.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct QuotaUsage {
     pub used_bytes: u64,
     pub limit_bytes: u64,
@@ -251,6 +292,11 @@ pub enum Protocol {
     Sieve,
     Dav,
     Jmap,
+    /// Exchange `ActiveSync` (EAS) mail sync. There is no separate
+    /// `eas_access` column/toggle yet: EAS follows the IMAP toggle
+    /// (see `AccountAccess::allows`), matching how Mailcow-style
+    /// panels gate `ActiveSync` with mailbox access.
+    Eas,
 }
 
 /// Per-protocol access toggles for an account (Mailcow `imap_access` etc.).
@@ -264,6 +310,9 @@ pub struct AccountAccess {
     pub sieve: bool,
     pub dav: bool,
     pub jmap: bool,
+    /// `ActiveSync` access; mirrors the IMAP toggle when loaded from
+    /// PostgreSQL (no dedicated column yet).
+    pub eas: bool,
 }
 
 impl Default for AccountAccess {
@@ -274,6 +323,7 @@ impl Default for AccountAccess {
             sieve: true,
             dav: true,
             jmap: true,
+            eas: true,
         }
     }
 }
@@ -289,6 +339,7 @@ impl Protocol {
             Protocol::Sieve => &["sieve"],
             Protocol::Dav => &["dav"],
             Protocol::Jmap => &["jmap", "imap"],
+            Protocol::Eas => &["eas", "activesync", "imap"],
         }
     }
 }
@@ -302,6 +353,7 @@ impl AccountAccess {
             Protocol::Sieve => self.sieve,
             Protocol::Dav => self.dav,
             Protocol::Jmap => self.jmap,
+            Protocol::Eas => self.eas && self.imap,
         }
     }
 }

@@ -58,16 +58,8 @@ impl AccountState {
             sieve_scripts: BTreeMap::new(),
         };
 
-        let defaults = [
-            ("INBOX", Some(SpecialUse::Inbox)),
-            ("Sent", Some(SpecialUse::Sent)),
-            ("Drafts", Some(SpecialUse::Drafts)),
-            ("Trash", Some(SpecialUse::Trash)),
-            ("Junk", Some(SpecialUse::Junk)),
-            ("Archive", Some(SpecialUse::Archive)),
-        ];
-
-        for (idx, (name, special_use)) in defaults.into_iter().enumerate() {
+        for (idx, (name, special_use)) in SpecialUse::DEFAULTS.into_iter().enumerate() {
+            let special_use = Some(special_use);
             let id = Uuid::new_v4();
             let mailbox = Mailbox {
                 id,
@@ -88,6 +80,65 @@ impl AccountState {
         }
 
         state
+    }
+
+    /// Creates/tags any missing canonical special-use mailboxes.
+    /// Returns ids of mailboxes created or re-tagged (for events).
+    fn ensure_special_mailboxes(&mut self, email: &str) -> Vec<MailboxId> {
+        let mut changed = Vec::new();
+        for (idx, (name, special_use)) in SpecialUse::DEFAULTS.into_iter().enumerate() {
+            if self
+                .mailboxes
+                .values()
+                .any(|mb| mb.special_use == Some(special_use))
+            {
+                continue;
+            }
+            // A mailbox already carrying the canonical name (created
+            // by a client without SPECIAL-USE) gets the role instead
+            // of a duplicate mailbox appearing next to it.
+            let existing = self
+                .mailboxes
+                .values()
+                .find(|mb| mb.name.eq_ignore_ascii_case(name) && mb.special_use.is_none())
+                .map(|mb| mb.id);
+            if existing.is_none()
+                && self
+                    .mailboxes
+                    .values()
+                    .any(|mb| mb.name.eq_ignore_ascii_case(name))
+            {
+                // Canonical name is taken by a mailbox holding a
+                // different role; leave both alone rather than
+                // stealing the role or creating a name clash.
+                continue;
+            }
+            if let Some(id) = existing {
+                if let Some(mb) = self.mailboxes.get_mut(&id) {
+                    mb.special_use = Some(special_use);
+                }
+                changed.push(id);
+                continue;
+            }
+            let id = Uuid::new_v4();
+            let mailbox = Mailbox {
+                id,
+                account: email.to_string(),
+                name: name.to_string(),
+                special_use: Some(special_use),
+                uid_validity: 1000 + (idx as u32),
+                next_uid: 1,
+                highest_modseq: 1,
+                subscribed: true,
+                created_at: Utc::now(),
+            };
+            self.mailbox_by_name
+                .insert(normalize_mailbox_name(name), id);
+            self.mailboxes.insert(id, mailbox);
+            self.messages.insert(id, BTreeMap::new());
+            changed.push(id);
+        }
+        changed
     }
 }
 
@@ -204,6 +255,10 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
                 if !is_argon2_phc(&acc.password_hash) {
                     acc.password_hash = stored;
                 }
+                // Backfill special-use mailboxes for accounts created
+                // before they were auto-provisioned (or whose folders
+                // were removed out of band).
+                acc.ensure_special_mailboxes(&key);
             }
             None => {
                 guard.insert(key.clone(), AccountState::new(&key, &stored, quota_bytes));
@@ -222,10 +277,16 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         password: &str,
         protocol: Protocol,
     ) -> StoreResult<bool> {
-        Ok(self
+        let ok = self
             .authenticate_inner(email, password, Some(protocol))
             .await?
-            && self.protocol_access(email, protocol).await?)
+            && self.protocol_access(email, protocol).await?;
+        if ok {
+            // First-login backfill for accounts provisioned outside
+            // ensure_account; idempotent and cheap when complete.
+            let _ = self.ensure_special_mailboxes(email).await;
+        }
+        Ok(ok)
     }
 
     async fn upsert_app_password(
@@ -294,6 +355,66 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         Ok(list)
     }
 
+    async fn ensure_special_mailboxes(&self, account: &str) -> StoreResult<Vec<Mailbox>> {
+        let key = normalize_account(account);
+        let (changed, mut list) = {
+            let mut guard = self.accounts.write().await;
+            let acc = guard
+                .get_mut(&key)
+                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+            let changed = acc.ensure_special_mailboxes(&key);
+            let list: Vec<Mailbox> = acc.mailboxes.values().cloned().collect();
+            (changed, list)
+        };
+        for mailbox_id in changed {
+            self.events.publish(StoreEvent::MailboxChanged {
+                account: key.clone(),
+                mailbox_id,
+            });
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(list)
+    }
+
+    async fn set_mailbox_special_use(
+        &self,
+        account: &str,
+        name: &str,
+        special_use: Option<SpecialUse>,
+    ) -> StoreResult<()> {
+        let key = normalize_account(account);
+        let norm_name = normalize_mailbox_name(name);
+        let mut guard = self.accounts.write().await;
+        let acc = guard
+            .get_mut(&key)
+            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let id = *acc
+            .mailbox_by_name
+            .get(&norm_name)
+            .ok_or_else(|| StoreError::MailboxNotFound(norm_name.clone()))?;
+        if let Some(su) = special_use {
+            if acc
+                .mailboxes
+                .values()
+                .any(|mb| mb.id != id && mb.special_use == Some(su))
+            {
+                return Err(StoreError::InvalidArgument(format!(
+                    "special-use role {} is already assigned to another mailbox",
+                    su.jmap_role()
+                )));
+            }
+        }
+        if let Some(mb) = acc.mailboxes.get_mut(&id) {
+            mb.special_use = special_use;
+        }
+        drop(guard);
+        self.events.publish(StoreEvent::MailboxChanged {
+            account: key,
+            mailbox_id: id,
+        });
+        Ok(())
+    }
+
     async fn create_mailbox(
         &self,
         account: &str,
@@ -315,6 +436,14 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
 
         if acc.mailbox_by_name.contains_key(&norm_name) {
             return Err(StoreError::MailboxAlreadyExists(norm_name));
+        }
+        if let Some(su) = special_use {
+            if acc.mailboxes.values().any(|mb| mb.special_use == Some(su)) {
+                return Err(StoreError::InvalidArgument(format!(
+                    "special-use role {} is already assigned to another mailbox",
+                    su.jmap_role()
+                )));
+            }
         }
 
         let id = Uuid::new_v4();
@@ -355,10 +484,17 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
             .get_mut(&key)
             .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
 
-        let id = acc
+        let id = *acc
             .mailbox_by_name
-            .remove(&norm_name)
-            .ok_or(StoreError::MailboxNotFound(norm_name))?;
+            .get(&norm_name)
+            .ok_or_else(|| StoreError::MailboxNotFound(norm_name.clone()))?;
+        if let Some(su) = acc.mailboxes.get(&id).and_then(|mb| mb.special_use) {
+            return Err(StoreError::InvalidArgument(format!(
+                "cannot delete special-use mailbox {norm_name} ({})",
+                su.jmap_role()
+            )));
+        }
+        acc.mailbox_by_name.remove(&norm_name);
         acc.mailboxes.remove(&id);
         if let Some(msgs) = acc.messages.remove(&id) {
             for msg in msgs.values() {
@@ -401,10 +537,17 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         if acc.mailbox_by_name.contains_key(&new_norm) {
             return Err(StoreError::MailboxAlreadyExists(new_norm));
         }
-        let id = acc
+        let id = *acc
             .mailbox_by_name
-            .remove(&old_norm)
-            .ok_or(StoreError::MailboxNotFound(old_norm))?;
+            .get(&old_norm)
+            .ok_or_else(|| StoreError::MailboxNotFound(old_norm.clone()))?;
+        if let Some(su) = acc.mailboxes.get(&id).and_then(|mb| mb.special_use) {
+            return Err(StoreError::InvalidArgument(format!(
+                "cannot rename special-use mailbox {old_norm} ({})",
+                su.jmap_role()
+            )));
+        }
+        acc.mailbox_by_name.remove(&old_norm);
         acc.mailbox_by_name.insert(new_norm.clone(), id);
         if let Some(mb) = acc.mailboxes.get_mut(&id) {
             mb.name = new_norm;
@@ -1127,10 +1270,21 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         let key = normalize_account(account);
         let guard = self.accounts.read().await;
         let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
+        // Report usage computed from the messages actually stored,
+        // not the enforcement counters, so IMAP GETQUOTA / JMAP
+        // Quota/get can never drift from reality.
+        let mut used_bytes = 0_u64;
+        let mut message_count = 0_u64;
+        for msgs in acc.messages.values() {
+            for msg in msgs.values() {
+                used_bytes = used_bytes.saturating_add(msg.size);
+                message_count += 1;
+            }
+        }
         Ok(QuotaUsage {
-            used_bytes: acc.used_bytes,
+            used_bytes,
             limit_bytes: acc.quota_limit_bytes,
-            message_count: acc.message_count,
+            message_count,
         })
     }
 

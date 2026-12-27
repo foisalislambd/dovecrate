@@ -3,7 +3,8 @@
 //! Exposes:
 //! - GET /.well-known/jmap — JMAP Session object discovery
 //! - POST /jmap — Batch method execution with RFC 8620 back-references (#resultOf)
-//!   supporting Core/echo, Mailbox/get, Mailbox/set, Mailbox/changes, Email/get,
+//!   supporting Core/echo, Mailbox/get, Mailbox/set, Mailbox/changes, Quota/get
+//!   (RFC 9425, real stored usage), Email/get,
 //!   Email/query (backed by Tantivy FTS), Email/set, Email/changes, Thread/get,
 //!   and EmailSubmission/set.
 
@@ -46,6 +47,8 @@ pub const MAX_ATTACHMENT_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 pub const CAP_CORE: &str = "urn:ietf:params:jmap:core";
 pub const CAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 pub const CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+/// RFC 9425 JMAP Quotas capability.
+pub const CAP_QUOTA: &str = "urn:ietf:params:jmap:quota";
 
 /// Outbound message payload handed to a `SubmissionTransport` by EmailSubmission/set.
 #[derive(Debug, Clone)]
@@ -209,7 +212,11 @@ async fn authenticate<S: MailStore>(state: &JmapState<S>, headers: &HeaderMap) -
             .list_accounts()
             .await
             .is_ok_and(|list| list.iter().any(|a| a.eq_ignore_ascii_case(&account)));
-        if !known {
+        if known {
+            // Webmail path for existing accounts: backfill any missing
+            // special-use mailboxes before Mailbox/get is served.
+            let _ = state.store.ensure_special_mailboxes(&account).await;
+        } else {
             state
                 .store
                 .ensure_account(&account, &Uuid::new_v4().to_string(), DEFAULT_QUOTA_BYTES)
@@ -281,7 +288,8 @@ async fn get_session<S: MailStore>(
             CAP_SUBMISSION: {
                 "maxDelayedSend": 0,
                 "submissionExtensions": {}
-            }
+            },
+            CAP_QUOTA: {}
         },
         "accounts": {
             account.clone(): {
@@ -290,13 +298,15 @@ async fn get_session<S: MailStore>(
                 "isReadOnly": false,
                 "accountCapabilities": {
                     CAP_MAIL: {},
-                    CAP_SUBMISSION: {}
+                    CAP_SUBMISSION: {},
+                    CAP_QUOTA: {}
                 }
             }
         },
         "primaryAccounts": {
             CAP_MAIL: account,
-            CAP_SUBMISSION: account
+            CAP_SUBMISSION: account,
+            CAP_QUOTA: account
         },
         "username": account,
         "apiUrl": format!("{base}/jmap"),
@@ -369,6 +379,10 @@ async fn post_jmap<S: MailStore>(
             "Mailbox/changes" => (
                 "Mailbox/changes".to_string(),
                 handle_mailbox_changes(&*state.store, &account, &args).await,
+            ),
+            "Quota/get" => (
+                "Quota/get".to_string(),
+                handle_quota_get(&*state.store, &account, &args).await,
             ),
             "Email/query" => (
                 "Email/query".to_string(),
@@ -560,6 +574,55 @@ async fn handle_mailbox_get<S: MailStore>(store: &S, account: &str, args: &Value
     })
 }
 
+/// RFC 9425 `Quota/get`: one account-scope octets quota whose `used`
+/// is computed by the store from the messages actually stored, so
+/// webmail quota displays show real usage.
+async fn handle_quota_get<S: MailStore>(store: &S, account: &str, args: &Value) -> Value {
+    let quota = store.get_quota(account).await.unwrap_or_default();
+    let quota_id = "account-octets";
+    let wanted: Option<Vec<String>> = args.get("ids").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    });
+    let (list, not_found) = match &wanted {
+        None => (vec![quota_object(quota_id, &quota)], Vec::new()),
+        Some(ids) => {
+            let mut list = Vec::new();
+            let mut not_found = Vec::new();
+            for id in ids {
+                if id == quota_id {
+                    list.push(quota_object(quota_id, &quota));
+                } else {
+                    not_found.push(id.clone());
+                }
+            }
+            (list, not_found)
+        }
+    };
+    json!({
+        "accountId": account,
+        "state": quota.used_bytes.to_string(),
+        "list": list,
+        "notFound": not_found
+    })
+}
+
+fn quota_object(id: &str, quota: &crate::store::QuotaUsage) -> Value {
+    json!({
+        "id": id,
+        "resourceType": "octets",
+        "used": quota.used_bytes,
+        "hardLimit": quota.limit_bytes,
+        "scope": "account",
+        "name": "Account storage",
+        "description": format!(
+            "{} messages stored; usage computed from stored message sizes",
+            quota.message_count
+        )
+    })
+}
+
 async fn handle_mailbox_set<S: MailStore>(store: &S, account: &str, args: &Value) -> Value {
     let old_state = compute_account_state(store, account).await.to_string();
     let mut created = Map::new();
@@ -578,7 +641,28 @@ async fn handle_mailbox_set<S: MailStore>(store: &S, account: &str, args: &Value
                 );
                 continue;
             };
-            match store.create_mailbox(account, name, None).await {
+            let role = match spec.get("role") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(r)) => {
+                    if let Some(su) = crate::store::SpecialUse::from_jmap_role(r) {
+                        Some(su)
+                    } else {
+                        not_created.insert(
+                                client_id.clone(),
+                                json!({"type": "invalidProperties", "description": format!("unknown mailbox role {r}")}),
+                            );
+                        continue;
+                    }
+                }
+                Some(_) => {
+                    not_created.insert(
+                        client_id.clone(),
+                        json!({"type": "invalidProperties", "description": "role must be a string or null"}),
+                    );
+                    continue;
+                }
+            };
+            match store.create_mailbox(account, name, role).await {
                 Ok(mb) => {
                     created.insert(client_id.clone(), json!({"id": mb.id.to_string()}));
                 }
@@ -612,6 +696,39 @@ async fn handle_mailbox_set<S: MailStore>(store: &S, account: &str, args: &Value
                     continue;
                 }
                 cur_name = new_name.to_string();
+            }
+            if let Some(role_val) = patch.get("role") {
+                let new_role = match role_val {
+                    Value::Null => None,
+                    Value::String(r) => {
+                        if let Some(su) = crate::store::SpecialUse::from_jmap_role(r) {
+                            Some(su)
+                        } else {
+                            not_updated.insert(
+                                id_str.clone(),
+                                json!({"type": "invalidProperties", "description": format!("unknown mailbox role {r}")}),
+                            );
+                            continue;
+                        }
+                    }
+                    _ => {
+                        not_updated.insert(
+                            id_str.clone(),
+                            json!({"type": "invalidProperties", "description": "role must be a string or null"}),
+                        );
+                        continue;
+                    }
+                };
+                if let Err(e) = store
+                    .set_mailbox_special_use(account, &cur_name, new_role)
+                    .await
+                {
+                    not_updated.insert(
+                        id_str.clone(),
+                        json!({"type": "invalidProperties", "description": e.to_string()}),
+                    );
+                    continue;
+                }
             }
             if let Some(sub) = patch.get("isSubscribed").and_then(Value::as_bool) {
                 let _ = store.set_subscribed(account, &cur_name, sub).await;

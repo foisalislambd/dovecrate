@@ -39,6 +39,15 @@ enabled = true
 bind = "127.0.0.1:8080"
 base_url = "http://127.0.0.1:8080"
 
+[activesync]
+# Exchange ActiveSync basic mail sync + Autodiscover, served on the
+# same HTTP listener as JMAP. Route /Microsoft-Server-ActiveSync and
+# /autodiscover/* to it from the mail host's TLS reverse proxy.
+enabled = true
+# Public base URL advertised by Autodiscover. Omit to derive it from
+# the request Host and X-Forwarded-Proto headers.
+# public_url = "https://mail.example.com"
+
 [[accounts]]
 email = "alice@example.com"
 password = "changeme"
@@ -60,7 +69,8 @@ quota_bytes = 1073741824
 
 [outbound]
 # SMTP relay for outbound mail: Sieve-generated mail (vacation
-# auto-replies, redirect/forwarding) and JMAP EmailSubmission/set
+# auto-replies, redirect/forwarding), JMAP EmailSubmission/set and
+# ActiveSync SendMail
 # (webmail send — without a relay, submission fails with cannotSend).
 # In the mailox stack: mxwire on the internal
 # network (it relay-authorizes this host via trusted_relay_networks).

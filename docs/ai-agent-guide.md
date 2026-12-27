@@ -1,6 +1,6 @@
 # dovecrate — AI agent guide
 
-Exact, copy-pasteable instructions for an AI agent (or a human in a hurry) deploying, configuring and verifying dovecrate v0.2.1. dovecrate is the Rust mail store and mailbox access server of the [mailox](https://github.com/foisalislambd/mailox) suite; it replaces Dovecot (IMAP/POP3/LMTP/Sieve) plus a JMAP mail store.
+Exact, copy-pasteable instructions for an AI agent (or a human in a hurry) deploying, configuring and verifying dovecrate v0.2.5. dovecrate is the Rust mail store and mailbox access server of the [mailox](https://github.com/foisalislambd/mailox) suite; it replaces Dovecot (IMAP/POP3/LMTP/Sieve) plus a JMAP mail store.
 
 ## Rules
 

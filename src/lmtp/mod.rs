@@ -418,6 +418,10 @@ async fn deliver_to_recipient<S: MailStore>(
     // forwarded copy behind a bounced original.
     let mut delivered_to: Option<String> = None;
     if let Some(target_mailbox) = &keep_target {
+        // Backfill canonical special-use folders (Junk/Sent/...) for
+        // accounts that predate auto-provisioning, so Sieve fileinto
+        // "Junk" lands in the real \Junk mailbox.
+        let _ = store.ensure_special_mailboxes(recipient).await;
         if store.get_mailbox(recipient, target_mailbox).await.is_err() {
             let _ = store.create_mailbox(recipient, target_mailbox, None).await;
         }

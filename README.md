@@ -3,9 +3,9 @@
 [![Crates.io](https://img.shields.io/crates/v/dovecrate.svg)](https://crates.io/crates/dovecrate)
 [![Docs.rs](https://docs.rs/dovecrate/badge.svg)](https://docs.rs/dovecrate)
 [![CI](https://github.com/foisalislambd/dovecrate/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/dovecrate/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**dovecrate** is a modern, memory-safe Rust mail store and mailbox access server built with `#![forbid(unsafe_code)]`. It serves IMAP4rev2/IMAPS, POP3/POP3S, LMTP local delivery, ManageSieve filtering, JMAP over HTTP, and embedded Tantivy full-text search from a single binary backed by compressed filesystem blobs and PostgreSQL (or in-memory metadata for quick local setups).
+**dovecrate** is a modern, memory-safe Rust mail store and mailbox access server built with `#![forbid(unsafe_code)]`. It serves IMAP4rev2/IMAPS, POP3/POP3S, LMTP local delivery, ManageSieve filtering, JMAP over HTTP, Exchange ActiveSync basic mail sync with Autodiscover, and embedded Tantivy full-text search from a single binary backed by compressed filesystem blobs and PostgreSQL (or in-memory metadata for quick local setups).
 
 **Replaces:** Dovecot (IMAP/POP3/LMTP/Sieve) plus a JMAP mail store.
 
@@ -25,7 +25,7 @@
 dovecrate is the mail store of [mailox](https://github.com/foisalislambd/mailox), a self-hosted mail server suite made of five focused Rust engines. mailox is the control plane (admin panel, webmail, provisioning, TLS); dovecrate stores the mail and serves it to clients. In a mailox deployment it:
 
 - receives local deliveries from [mxwire](https://github.com/foisalislambd/mxwire) over LMTP,
-- serves mailboxes to desktop/mobile clients over IMAP and POP3, and to the mailox webmail over JMAP,
+- serves mailboxes to desktop/mobile clients over IMAP, POP3 and ActiveSync, and to the mailox webmail over JMAP,
 - runs each user's Sieve filters on delivery and lets users manage them via ManageSieve,
 - is provisioned by mailox through its JMAP service-auth endpoint (see [Integration with mailox](#integration-with-mailox)).
 
@@ -33,7 +33,10 @@ It also runs standalone with accounts declared in its config file.
 
 ## Features
 
-- **Complete mailbox protocols** — IMAP4rev2/IMAPS (IDLE, CONDSTORE, QRESYNC, MOVE, SPECIAL-USE, QUOTA), POP3/POP3S, LMTP, ManageSieve (RFC 5228), and JMAP (RFC 8620/8621).
+- **Complete mailbox protocols** — IMAP4rev2/IMAPS (IDLE, CONDSTORE, QRESYNC, MOVE, SPECIAL-USE + CREATE-SPECIAL-USE, QUOTA), POP3/POP3S, LMTP, ManageSieve (RFC 5228), and JMAP (RFC 8620/8621, plus RFC 9425 `Quota/get`).
+- **Special-use folders** — INBOX, Sent, Drafts, Trash, Junk and Archive are auto-created for new accounts and backfilled for existing accounts (migration, `ensure_account`, and first login); a plain folder already carrying a canonical name is tagged with the role instead of duplicated, roles are unique per account, and special-use folders cannot be deleted or renamed.
+- **Real quota usage** — IMAP `GETQUOTA`/`GETQUOTAROOT` and JMAP `Quota/get` report usage computed from the messages actually stored, never a drift-prone counter.
+- **Exchange ActiveSync (basic mail sync)** — EAS 12.1/14.0/14.1 `FolderSync`, `Sync` (mail Add/Change/Delete/Fetch, read-flag changes, delete-to-Trash), `Ping`, `Provision` (no device policy enforced), `SendMail`/`SmartReply`/`SmartForward` via the outbound relay, `MoveItems`, folder create/delete/update, `GetItemEstimate`, `OPTIONS`, and POX Autodiscover at `/autodiscover/autodiscover.xml`. Honest limits: no calendar/contacts/tasks sync (davbay serves those over CalDAV/CardDAV), no attachment download, no Search/Settings, and `FilterType` date windows are ignored (whole mailbox syncs, paged by window size).
 - **Embedded full-text search** — Tantivy indexing inside the daemon, no external search service.
 - **Compressed mail storage** — content-addressed (SHA-256) filesystem blob store with Zstd (or gzip/none) compression; metadata in PostgreSQL with migrations run automatically on startup, or in memory for development.
 - **Per-account control** — quotas, per-protocol access toggles (IMAP, POP3, Sieve, DAV, JMAP) and per-protocol app passwords (Argon2id hashes provisioned by mailox) per account.
@@ -82,6 +85,7 @@ One TOML file, passed with `--config` (or the `DOVECRATE_CONFIG` environment var
 | `[managesieve]` | `enabled`, `bind` |
 | `[outbound]` | `smtp_addr`, `helo_domain` — relay for Sieve vacation/redirect mail and JMAP `EmailSubmission/set` (webmail send) |
 | `[jmap]` | `enabled`, `bind`, `base_url`, optional `service_secret` for mailox provisioning (prefer the `DOVECRATE_JMAP_SERVICE_SECRET` env var) |
+| `[activesync]` | `enabled`, optional `public_url` advertised by Autodiscover (else derived from Host/`X-Forwarded-Proto`); served on the `[jmap]` HTTP listener |
 | `[[accounts]]` | Standalone accounts: `email`, `password` (plaintext is hashed before storage; an Argon2id PHC string is stored as-is), `quota_bytes`, per-protocol access toggles |
 
 Minimal example:
@@ -124,6 +128,10 @@ bind = "0.0.0.0:4190"
 enabled = true
 bind = "127.0.0.1:8080"
 base_url = "http://127.0.0.1:8080"
+
+[activesync]
+enabled = true
+# public_url = "https://mail.example.com"
 ```
 
 Keep the config file `0600` if it contains account passwords or a database URL.
@@ -136,7 +144,7 @@ Keep the config file `0600` if it contains account passwords or a database URL.
 | `110` / `995` | POP3 (STARTTLS) / POP3S (implicit TLS) | Mailbox access |
 | `24` | LMTP | Local delivery from your MTA (keep private) |
 | `4190` | ManageSieve | User filter-script management |
-| `8080` | HTTP | JMAP API, `GET /healthz`, `GET /metrics` (keep private / behind your proxy) |
+| `8080` | HTTP | JMAP API, ActiveSync (`/Microsoft-Server-ActiveSync`), Autodiscover (`/autodiscover/autodiscover.xml`), `GET /healthz`, `GET /metrics` (keep private / behind your proxy; route the ActiveSync/Autodiscover paths publicly over TLS) |
 
 ## Integration with mailox
 
@@ -158,7 +166,7 @@ dovecrate --config dovecrate.toml check-config
 # Validate a Sieve filter script (RFC 5228)
 dovecrate check-sieve ./filters/default.sieve
 
-# Start all mailbox listeners (IMAP, POP3, LMTP, ManageSieve, JMAP)
+# Start all mailbox listeners (IMAP, POP3, LMTP, ManageSieve, JMAP, ActiveSync)
 dovecrate --config dovecrate.toml serve
 ```
 
@@ -202,9 +210,5 @@ Mailox is built as five focused, standalone Rust engines that work together or i
 
 ## License
 
-Dual-licensed under either of:
-
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
-
-at your option.
+Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE) or
+<https://www.apache.org/licenses/LICENSE-2.0>).

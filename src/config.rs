@@ -23,6 +23,8 @@ pub struct Config {
     #[serde(default)]
     pub jmap: JmapSection,
     #[serde(default)]
+    pub activesync: ActiveSyncSection,
+    #[serde(default)]
     pub outbound: OutboundSection,
     #[serde(default)]
     pub accounts: Vec<BootstrapAccount>,
@@ -209,6 +211,30 @@ impl Default for JmapSection {
             bind: default_jmap_bind(),
             base_url: default_jmap_base_url(),
             service_secret: None,
+        }
+    }
+}
+
+/// Exchange `ActiveSync` basic mail sync + Autodiscover, served on
+/// the same HTTP listener as JMAP (`[jmap] bind`) so the mail host's
+/// TLS reverse proxy can route `/Microsoft-Server-ActiveSync` and
+/// `/autodiscover/*` to it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActiveSyncSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Public base URL advertised by Autodiscover, e.g.
+    /// `https://mail.example.com`. Omit to derive it from the
+    /// request Host and `X-Forwarded-Proto` headers.
+    #[serde(default)]
+    pub public_url: Option<String>,
+}
+
+impl Default for ActiveSyncSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            public_url: None,
         }
     }
 }
