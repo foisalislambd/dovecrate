@@ -584,8 +584,7 @@ async fn activesync_ping_provision_sendmail_autodiscover_options() {
         ],
     );
     let app2 = app.clone();
-    let mut ping_task =
-        tokio::spawn(async move { eas_call(&app2, "Ping", Some(&ping_doc)).await });
+    let mut ping_task = tokio::spawn(async move { eas_call(&app2, "Ping", Some(&ping_doc)).await });
     // Keep delivering mail until Ping answers. A single append after a
     // fixed sleep races Ping's initial snapshot: under CI load (Argon2
     // auth + parallel tests) the append can land before the snapshot,
