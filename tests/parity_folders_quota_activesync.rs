@@ -584,10 +584,22 @@ async fn activesync_ping_provision_sendmail_autodiscover_options() {
         ],
     );
     let app2 = app.clone();
-    let ping_task = tokio::spawn(async move { eas_call(&app2, "Ping", Some(&ping_doc)).await });
-    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    append(&store, "INBOX", "New mail", "body").await;
-    let (status, _, bytes) = ping_task.await.unwrap();
+    let mut ping_task =
+        tokio::spawn(async move { eas_call(&app2, "Ping", Some(&ping_doc)).await });
+    // Keep delivering mail until Ping answers. A single append after a
+    // fixed sleep races Ping's initial snapshot: under CI load (Argon2
+    // auth + parallel tests) the append can land before the snapshot,
+    // so Ping sees no change and returns status 1 after the full 60s
+    // heartbeat. Appending every second guarantees a change after the
+    // snapshot, whenever it is taken.
+    let (status, _, bytes) = loop {
+        tokio::select! {
+            joined = &mut ping_task => break joined.unwrap(),
+            () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                append(&store, "INBOX", "New mail", "body").await;
+            }
+        }
+    };
     assert_eq!(status, StatusCode::OK);
     let doc = decode(&bytes);
     assert_eq!(doc.child_text(ping::PAGE, ping::STATUS), Some("2"));
