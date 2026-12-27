@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Parity wave: special-use folder auto-create/backfill, real quota
-//! usage (store + JMAP Quota/get), and ActiveSync basic mail sync
+//! usage (store + JMAP Quota/get), and `ActiveSync` basic mail sync
 //! (FolderSync/Sync/Ping/Provision/SendMail/Autodiscover).
 
 use std::collections::BTreeSet;
@@ -268,7 +268,7 @@ async fn eas_call(
 ) -> (StatusCode, axum::http::HeaderMap, Bytes) {
     let basic = BASE64.encode(format!("{ALICE}:{PASS}"));
     let body = doc
-        .map(|d| dovecrate::activesync::wbxml::encode(d))
+        .map(dovecrate::activesync::wbxml::encode)
         .unwrap_or_default();
     let req = Request::builder()
         .method(Method::POST)
