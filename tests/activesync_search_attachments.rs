@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! ActiveSync `Search` (Mailbox store) and `ItemOperations` Fetch
+//! `ActiveSync` `Search` (Mailbox store) and `ItemOperations` Fetch
 //! (attachment download), plus attachment metadata in Sync.
 
 use std::collections::BTreeSet;
@@ -144,12 +144,11 @@ async fn activesync_sync_emits_attachment_metadata_and_fetch_downloads_it() {
     assert_eq!(adds.len(), 2);
     let attachment = adds
         .iter()
-        .filter_map(|add| {
+        .find_map(|add| {
             add.child(airsync::PAGE, airsync::APPLICATION_DATA)
                 .and_then(|ad| ad.child(airsync_base::PAGE, airsync_base::ATTACHMENTS))
                 .and_then(|atts| atts.child(airsync_base::PAGE, airsync_base::ATTACHMENT))
         })
-        .next()
         .expect("one message has attachment metadata");
     assert_eq!(
         attachment.child_text(airsync_base::PAGE, airsync_base::DISPLAY_NAME),
