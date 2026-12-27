@@ -215,7 +215,7 @@ impl Default for JmapSection {
     }
 }
 
-/// Exchange ActiveSync basic mail sync + Autodiscover, served on
+/// Exchange `ActiveSync` basic mail sync + Autodiscover, served on
 /// the same HTTP listener as JMAP (`[jmap] bind`) so the mail host's
 /// TLS reverse proxy can route `/Microsoft-Server-ActiveSync` and
 /// `/autodiscover/*` to it.

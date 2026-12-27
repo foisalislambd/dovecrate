@@ -52,7 +52,7 @@ fn roles(boxes: &[dovecrate::store::Mailbox]) -> Vec<(String, Option<SpecialUse>
         .iter()
         .map(|mb| (mb.name.clone(), mb.special_use))
         .collect();
-    out.sort();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
