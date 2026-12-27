@@ -1,4 +1,4 @@
-//! dovecrate — Memory-safe Rust `IMAP4rev2`, POP3, LMTP, JMAP, ActiveSync, Sieve, and Tantivy FTS mail store server.
+//! dovecrate — Memory-safe Rust `IMAP4rev2`, POP3, LMTP, JMAP, `ActiveSync`, Sieve, and Tantivy FTS mail store server.
 
 #![forbid(unsafe_code)]
 

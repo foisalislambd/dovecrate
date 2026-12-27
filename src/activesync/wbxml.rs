@@ -1,11 +1,11 @@
-//! Minimal WBXML (WAP Binary XML) codec for Exchange ActiveSync,
+//! Minimal WBXML (WAP Binary XML) codec for Exchange `ActiveSync`,
 //! implementing the subset of \[MS-ASWBXML\] the mail commands need:
 //! code-page switching, inline strings, and opaque data. EAS payloads
 //! carry no attributes, so attribute lists are rejected on decode.
 //!
 //! Token values below are from the \[MS-ASWBXML\] code-page tables
-//! (AirSync 0, Email 2, Move 5, GetItemEstimate 6, FolderHierarchy 7,
-//! Ping 13, Provision 14, AirSyncBase 17, ComposeMail 21).
+//! (`AirSync` 0, Email 2, Move 5, `GetItemEstimate` 6, `FolderHierarchy` 7,
+//! Ping 13, Provision 14, `AirSyncBase` 17, `ComposeMail` 21).
 
 /// One WBXML element: a `(code page, token)` tag with optional text,
 /// opaque bytes, and child elements.
@@ -17,7 +17,7 @@ pub struct Element {
     pub token: u8,
     /// Inline string content, if any.
     pub text: Option<String>,
-    /// Opaque (binary) content, if any (e.g. ComposeMail `Mime`).
+    /// Opaque (binary) content, if any (e.g. `ComposeMail` `Mime`).
     pub opaque: Option<Vec<u8>>,
     /// Child elements.
     pub children: Vec<Element>,
@@ -85,7 +85,7 @@ impl Element {
     }
 }
 
-/// Code page 0: AirSync.
+/// Code page 0: `AirSync`.
 pub mod airsync {
     /// Code page number.
     pub const PAGE: u8 = 0;
@@ -185,7 +185,7 @@ pub mod move_items {
     pub const DST_MSG_ID: u8 = 0x0C;
 }
 
-/// Code page 6: GetItemEstimate.
+/// Code page 6: `GetItemEstimate`.
 pub mod item_estimate {
     /// Code page number.
     pub const PAGE: u8 = 6;
@@ -207,7 +207,7 @@ pub mod item_estimate {
     pub const STATUS: u8 = 0x0E;
 }
 
-/// Code page 7: FolderHierarchy.
+/// Code page 7: `FolderHierarchy`.
 pub mod folder {
     /// Code page number.
     pub const PAGE: u8 = 7;
@@ -285,7 +285,7 @@ pub mod provision {
     pub const EAS_PROVISION_DOC: u8 = 0x0D;
 }
 
-/// Code page 17: AirSyncBase.
+/// Code page 17: `AirSyncBase`.
 pub mod airsync_base {
     /// Code page number.
     pub const PAGE: u8 = 17;
@@ -311,7 +311,7 @@ pub mod airsync_base {
     pub const PREVIEW: u8 = 0x18;
 }
 
-/// Code page 21: ComposeMail.
+/// Code page 21: `ComposeMail`.
 pub mod compose_mail {
     /// Code page number.
     pub const PAGE: u8 = 21;
@@ -348,7 +348,7 @@ const STR_T: u8 = 0x83;
 
 /// Encodes an element tree as a WBXML document
 /// (version 1.3, public id 1, UTF-8, no string table — the header
-/// Exchange ActiveSync uses).
+/// Exchange `ActiveSync` uses).
 pub fn encode(root: &Element) -> Vec<u8> {
     let mut out = vec![0x03, 0x01, 0x6A, 0x00];
     let mut page = 0_u8;

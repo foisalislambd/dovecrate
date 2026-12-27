@@ -212,16 +212,16 @@ async fn authenticate<S: MailStore>(state: &JmapState<S>, headers: &HeaderMap) -
             .list_accounts()
             .await
             .is_ok_and(|list| list.iter().any(|a| a.eq_ignore_ascii_case(&account)));
-        if !known {
+        if known {
+            // Webmail path for existing accounts: backfill any missing
+            // special-use mailboxes before Mailbox/get is served.
+            let _ = state.store.ensure_special_mailboxes(&account).await;
+        } else {
             state
                 .store
                 .ensure_account(&account, &Uuid::new_v4().to_string(), DEFAULT_QUOTA_BYTES)
                 .await
                 .ok()?;
-        } else {
-            // Webmail path for existing accounts: backfill any missing
-            // special-use mailboxes before Mailbox/get is served.
-            let _ = state.store.ensure_special_mailboxes(&account).await;
         }
         return Some(account);
     }
@@ -643,16 +643,17 @@ async fn handle_mailbox_set<S: MailStore>(store: &S, account: &str, args: &Value
             };
             let role = match spec.get("role") {
                 None | Some(Value::Null) => None,
-                Some(Value::String(r)) => match crate::store::SpecialUse::from_jmap_role(r) {
-                    Some(su) => Some(su),
-                    None => {
+                Some(Value::String(r)) => {
+                    if let Some(su) = crate::store::SpecialUse::from_jmap_role(r) {
+                        Some(su)
+                    } else {
                         not_created.insert(
                                 client_id.clone(),
                                 json!({"type": "invalidProperties", "description": format!("unknown mailbox role {r}")}),
                             );
                         continue;
                     }
-                },
+                }
                 Some(_) => {
                     not_created.insert(
                         client_id.clone(),
@@ -699,16 +700,17 @@ async fn handle_mailbox_set<S: MailStore>(store: &S, account: &str, args: &Value
             if let Some(role_val) = patch.get("role") {
                 let new_role = match role_val {
                     Value::Null => None,
-                    Value::String(r) => match crate::store::SpecialUse::from_jmap_role(r) {
-                        Some(su) => Some(su),
-                        None => {
+                    Value::String(r) => {
+                        if let Some(su) = crate::store::SpecialUse::from_jmap_role(r) {
+                            Some(su)
+                        } else {
                             not_updated.insert(
                                 id_str.clone(),
                                 json!({"type": "invalidProperties", "description": format!("unknown mailbox role {r}")}),
                             );
                             continue;
                         }
-                    },
+                    }
                     _ => {
                         not_updated.insert(
                             id_str.clone(),

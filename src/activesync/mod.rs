@@ -1,8 +1,8 @@
-//! Exchange ActiveSync (EAS) basic mail sync over HTTP/WBXML.
+//! Exchange `ActiveSync` (EAS) basic mail sync over HTTP/WBXML.
 //!
 //! Implemented commands (protocol versions 12.1 / 14.0 / 14.1):
 //! `FolderSync`, `Sync` (mail Add/Change/Delete/Fetch, client
-//! read-flag `Change`, client `Delete` with DeletesAsMoves),
+//! read-flag `Change`, client `Delete` with `DeletesAsMoves`),
 //! `Ping`, `Provision` (no device policy enforced), `SendMail` /
 //! `SmartReply` / `SmartForward` (via the outbound SMTP relay),
 //! `MoveItems`, `FolderCreate` / `FolderDelete` / `FolderUpdate`,
@@ -59,15 +59,15 @@ pub const PROTOCOL_COMMANDS: &str = "FolderSync,Sync,Ping,Provision,SendMail,Sma
 const WBXML_CONTENT_TYPE: &str = "application/vnd.ms-sync.wbxml";
 /// Hard cap on messages returned in one Sync response.
 const MAX_WINDOW: usize = 512;
-/// Default body truncation when the client sends no BodyPreference.
+/// Default body truncation when the client sends no `BodyPreference`.
 const DEFAULT_TRUNCATION: usize = 100 * 1024;
 
-/// Shared state for the ActiveSync router.
+/// Shared state for the `ActiveSync` router.
 #[derive(Debug)]
 pub struct ActiveSyncState<S: MailStore> {
     /// Mail store.
     pub store: Arc<S>,
-    /// Outbound relay for `SendMail`; `None` makes SendMail fail
+    /// Outbound relay for `SendMail`; `None` makes `SendMail` fail
     /// with HTTP 500 instead of silently dropping mail.
     pub submission_transport: Option<Arc<dyn SubmissionTransport>>,
     /// Public base URL for Autodiscover (e.g. `https://mail.example.com`).
@@ -124,7 +124,7 @@ impl<S: MailStore> ActiveSyncState<S> {
     }
 }
 
-/// Builds the ActiveSync + Autodiscover axum router. Merge it into
+/// Builds the `ActiveSync` + Autodiscover axum router. Merge it into
 /// the JMAP HTTP router (same listener) or serve it standalone
 /// behind the TLS reverse proxy that fronts the mail host.
 pub fn router<S: MailStore + 'static>(state: ActiveSyncState<S>) -> Router {
@@ -323,7 +323,7 @@ fn server_error(e: impl std::fmt::Display) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 
-/// EAS folder type for a mailbox (MS-ASCMD FolderSync `Type`).
+/// EAS folder type for a mailbox (MS-ASCMD `FolderSync` `Type`).
 fn folder_type(mb: &Mailbox) -> u32 {
     match mb.special_use {
         Some(SpecialUse::Inbox) => 2,
@@ -349,7 +349,7 @@ fn folder_add_element(mb: &Mailbox) -> Element {
     )
 }
 
-/// Fingerprint of the folder hierarchy, used as the FolderSync key:
+/// Fingerprint of the folder hierarchy, used as the `FolderSync` key:
 /// unchanged hierarchy + matching key means "no changes".
 fn folder_sync_key(mailboxes: &[Mailbox]) -> String {
     let mut sorted: Vec<&Mailbox> = mailboxes.iter().collect();
@@ -491,14 +491,14 @@ fn parse_body_pref(options: Option<&Element>) -> BodyPref {
     pref
 }
 
-fn format_address(name: &Option<String>, email: &str) -> String {
+fn format_address(name: Option<&String>, email: &str) -> String {
     match name {
         Some(name) if !name.trim().is_empty() => format!("{} <{email}>", name.trim()),
         _ => email.to_string(),
     }
 }
 
-/// Builds the `ApplicationData` for one message (Email + AirSyncBase
+/// Builds the `ApplicationData` for one message (Email + `AirSyncBase`
 /// Body). `raw` is the stored RFC 5322 message.
 fn application_data(meta: &MessageMeta, raw: &[u8], pref: &BodyPref) -> Element {
     let parsed = ParsedMime::parse(raw);
@@ -506,7 +506,7 @@ fn application_data(meta: &MessageMeta, raw: &[u8], pref: &BodyPref) -> Element 
     let join = |addrs: &[crate::store::EmailAddress]| {
         addrs
             .iter()
-            .map(|a| format_address(&a.name, &a.email))
+            .map(|a| format_address(a.name.as_ref(), &a.email))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -520,7 +520,7 @@ fn application_data(meta: &MessageMeta, raw: &[u8], pref: &BodyPref) -> Element 
         children.push(Element::text(
             email::PAGE,
             email::FROM,
-            format_address(&from.name, &from.email),
+            format_address(from.name.as_ref(), &from.email),
         ));
     } else if !meta.headers.from.is_empty() {
         children.push(Element::text(
@@ -847,15 +847,11 @@ async fn sync_collection<S: MailStore>(
 
     // 2. Server changes for the client's sync key.
     let status = state.store.mailbox_status(account, mailbox_id).await;
-    let (highest_modseq, uid_next) = status
-        .map(|st| (st.highest_modseq, st.uid_next))
-        .unwrap_or((1, 1));
+    let (highest_modseq, uid_next) = status.map_or((1, 1), |st| (st.highest_modseq, st.uid_next));
     let max_uid_now = uid_next.saturating_sub(1);
     let mut commands_out: Vec<Element> = Vec::new();
     let mut more_available = false;
-    let new_key = if !get_changes {
-        key
-    } else {
+    let new_key = if get_changes {
         match key {
             SyncKey::Initial | SyncKey::Paging { .. } => {
                 let (cursor, watermark, max_uid) = match key {
@@ -964,6 +960,8 @@ async fn sync_collection<S: MailStore>(
                 }
             }
         }
+    } else {
+        key
     };
 
     let mut children = vec![
@@ -984,7 +982,7 @@ async fn sync_collection<S: MailStore>(
     Element::new(airsync::PAGE, airsync::COLLECTION, children)
 }
 
-/// Client Delete: move to Trash when DeletesAsMoves and the message
+/// Client Delete: move to Trash when `DeletesAsMoves` and the message
 /// is not already in Trash; otherwise permanently expunge.
 async fn delete_message<S: MailStore>(
     state: &ActiveSyncState<S>,
@@ -1088,8 +1086,7 @@ async fn ping_cmd<S: MailStore>(
                 let mark = store
                     .mailbox_status(&account, id)
                     .await
-                    .map(|st| (st.highest_modseq, st.messages))
-                    .unwrap_or((0, 0));
+                    .map_or((0, 0), |st| (st.highest_modseq, st.messages));
                 out.push((id, mark));
             }
             out
@@ -1541,7 +1538,7 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// POX Autodiscover: returns the MobileSync (ActiveSync) server URL
+/// POX Autodiscover: returns the `MobileSync` (`ActiveSync`) server URL
 /// for the requested mailbox. Credentials, when supplied, are
 /// verified; the response itself only reveals the server URL.
 async fn post_autodiscover<S: MailStore>(
@@ -1557,19 +1554,18 @@ async fn post_autodiscover<S: MailStore>(
     let email = extract_xml_text(&request, "EMailAddress")
         .or_else(|| extract_xml_text(&request, "EmailAddress"))
         .unwrap_or_default();
-    let base = match &state.public_url {
-        Some(url) => url.trim_end_matches('/').to_string(),
-        None => {
-            let host = headers
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("localhost");
-            let proto = headers
-                .get("x-forwarded-proto")
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("https");
-            format!("{proto}://{host}")
-        }
+    let base = if let Some(url) = &state.public_url {
+        url.trim_end_matches('/').to_string()
+    } else {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("localhost");
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("https");
+        format!("{proto}://{host}")
     };
     let server_url = format!("{base}/Microsoft-Server-ActiveSync");
     let display_name = if email.is_empty() {

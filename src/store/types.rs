@@ -292,10 +292,10 @@ pub enum Protocol {
     Sieve,
     Dav,
     Jmap,
-    /// Exchange ActiveSync (EAS) mail sync. There is no separate
+    /// Exchange `ActiveSync` (EAS) mail sync. There is no separate
     /// `eas_access` column/toggle yet: EAS follows the IMAP toggle
     /// (see `AccountAccess::allows`), matching how Mailcow-style
-    /// panels gate ActiveSync with mailbox access.
+    /// panels gate `ActiveSync` with mailbox access.
     Eas,
 }
 
@@ -310,7 +310,7 @@ pub struct AccountAccess {
     pub sieve: bool,
     pub dav: bool,
     pub jmap: bool,
-    /// ActiveSync access; mirrors the IMAP toggle when loaded from
+    /// `ActiveSync` access; mirrors the IMAP toggle when loaded from
     /// PostgreSQL (no dedicated column yet).
     pub eas: bool,
 }
