@@ -399,7 +399,8 @@ fn encode_mb_u32(mut value: u32, out: &mut Vec<u8>) {
             break;
         }
     }
-    for b in &mut buf[i..buf.len() - 1] {
+    let end = buf.len() - 1;
+    for b in &mut buf[i..end] {
         *b |= 0x80;
     }
     out.extend_from_slice(&buf[i..]);
