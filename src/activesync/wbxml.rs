@@ -5,7 +5,8 @@
 //!
 //! Token values below are from the \[MS-ASWBXML\] code-page tables
 //! (`AirSync` 0, Email 2, Move 5, `GetItemEstimate` 6, `FolderHierarchy` 7,
-//! Ping 13, Provision 14, `AirSyncBase` 17, `ComposeMail` 21).
+//! Ping 13, Provision 14, Search 15, `AirSyncBase` 17,
+//! `ItemOperations` 20, `ComposeMail` 21).
 
 /// One WBXML element: a `(code page, token)` tag with optional text,
 /// opaque bytes, and child elements.
@@ -305,10 +306,94 @@ pub mod airsync_base {
     pub const ESTIMATED_DATA_SIZE: u8 = 0x0C;
     /// `Truncated`
     pub const TRUNCATED: u8 = 0x0D;
+    /// `Attachments`
+    pub const ATTACHMENTS: u8 = 0x0E;
+    /// `Attachment`
+    pub const ATTACHMENT: u8 = 0x0F;
+    /// `DisplayName`
+    pub const DISPLAY_NAME: u8 = 0x10;
+    /// `FileReference`
+    pub const FILE_REFERENCE: u8 = 0x11;
+    /// `Method`
+    pub const METHOD: u8 = 0x12;
+    /// `ContentId`
+    pub const CONTENT_ID: u8 = 0x13;
+    /// `IsInline`
+    pub const IS_INLINE: u8 = 0x15;
     /// `NativeBodyType`
     pub const NATIVE_BODY_TYPE: u8 = 0x16;
+    /// `ContentType`
+    pub const CONTENT_TYPE: u8 = 0x17;
     /// `Preview`
     pub const PREVIEW: u8 = 0x18;
+}
+
+/// Code page 15: Search.
+pub mod search {
+    /// Code page number.
+    pub const PAGE: u8 = 15;
+    /// `Search`
+    pub const SEARCH: u8 = 0x05;
+    /// `Store`
+    pub const STORE: u8 = 0x07;
+    /// `Name`
+    pub const NAME: u8 = 0x08;
+    /// `Query`
+    pub const QUERY: u8 = 0x09;
+    /// `Options`
+    pub const OPTIONS: u8 = 0x0A;
+    /// `Range`
+    pub const RANGE: u8 = 0x0B;
+    /// `Status`
+    pub const STATUS: u8 = 0x0C;
+    /// `Response`
+    pub const RESPONSE: u8 = 0x0D;
+    /// `Result`
+    pub const RESULT: u8 = 0x0E;
+    /// `Properties`
+    pub const PROPERTIES: u8 = 0x0F;
+    /// `Total`
+    pub const TOTAL: u8 = 0x10;
+    /// `EqualTo`
+    pub const EQUAL_TO: u8 = 0x11;
+    /// `Value`
+    pub const VALUE: u8 = 0x12;
+    /// `And`
+    pub const AND: u8 = 0x13;
+    /// `Or`
+    pub const OR: u8 = 0x14;
+    /// `FreeText`
+    pub const FREE_TEXT: u8 = 0x15;
+    /// `LongId`
+    pub const LONG_ID: u8 = 0x18;
+}
+
+/// Code page 20: `ItemOperations`.
+pub mod item_operations {
+    /// Code page number.
+    pub const PAGE: u8 = 20;
+    /// `ItemOperations`
+    pub const ITEM_OPERATIONS: u8 = 0x05;
+    /// `Fetch`
+    pub const FETCH: u8 = 0x06;
+    /// `Store`
+    pub const STORE: u8 = 0x07;
+    /// `Options`
+    pub const OPTIONS: u8 = 0x08;
+    /// `Range`
+    pub const RANGE: u8 = 0x09;
+    /// `Total`
+    pub const TOTAL: u8 = 0x0A;
+    /// `Properties`
+    pub const PROPERTIES: u8 = 0x0B;
+    /// `Data`
+    pub const DATA: u8 = 0x0C;
+    /// `Status`
+    pub const STATUS: u8 = 0x0D;
+    /// `Response`
+    pub const RESPONSE: u8 = 0x0E;
+    /// `EmptyFolderContents`
+    pub const EMPTY_FOLDER_CONTENTS: u8 = 0x12;
 }
 
 /// Code page 21: `ComposeMail`.
