@@ -5,6 +5,8 @@
 [![CI](https://github.com/foisalislambd/dovecrate/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/dovecrate/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+Current release: **0.2.7**. Apache-2.0 only.
+
 **dovecrate** is a modern, memory-safe Rust mail store and mailbox access server built with `#![forbid(unsafe_code)]`. It serves IMAP4rev2/IMAPS, POP3/POP3S, LMTP local delivery, ManageSieve filtering, JMAP over HTTP, Exchange ActiveSync basic mail sync with Autodiscover, and embedded Tantivy full-text search from a single binary backed by compressed filesystem blobs and PostgreSQL (or in-memory metadata for quick local setups).
 
 **Replaces:** Dovecot (IMAP/POP3/LMTP/Sieve) plus a JMAP mail store.
