@@ -1,14 +1,14 @@
 [package]
 name = "dovecrate"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 rust-version = "1.82"
-description = "Memory-safe Rust IMAP4rev2, POP3, LMTP, JMAP, Sieve, and Tantivy FTS mail store server"
-license = "MIT OR Apache-2.0"
+description = "Memory-safe Rust IMAP4rev2, POP3, LMTP, JMAP, ActiveSync, Sieve, and Tantivy FTS mail store server"
+license = "Apache-2.0"
 authors = ["Foisal Islam <foisalislambd@users.noreply.github.com>"]
 repository = "https://github.com/foisalislambd/dovecrate"
 readme = "README.md"
-keywords = ["imap", "pop3", "lmtp", "jmap", "sieve"]
+keywords = ["imap", "pop3", "lmtp", "jmap", "activesync"]
 categories = ["network-programming", "email"]
 exclude = [
     "target/*",

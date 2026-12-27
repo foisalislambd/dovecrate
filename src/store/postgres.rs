@@ -64,6 +64,12 @@ impl<B: BlobStore> PgMailStore<B> {
             .execute(&self.pool)
             .await
             .map_err(|e| StoreError::Database(format!("migration 0004 failed: {e}")))?;
+        sqlx::raw_sql(include_str!(
+            "../../migrations/0005_special_use_backfill.sql"
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Database(format!("migration 0005 failed: {e}")))?;
         Ok(())
     }
 
@@ -289,39 +295,56 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
             .execute(&mut *tx)
             .await?;
 
-            sqlx::query(
-                "INSERT INTO quota_usage (account_id, used_bytes, message_count) VALUES ($1, 0, 0) ON CONFLICT DO NOTHING",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-
-            let defaults = [
-                ("INBOX", Some("inbox"), 1000_i64),
-                ("Sent", Some("sent"), 1001_i64),
-                ("Drafts", Some("drafts"), 1002_i64),
-                ("Trash", Some("trash"), 1003_i64),
-                ("Junk", Some("junk"), 1004_i64),
-                ("Archive", Some("archive"), 1005_i64),
-            ];
-            for (name, special_use, uid_validity) in defaults {
-                sqlx::query(
-                    "INSERT INTO mailboxes (id, account_id, name, special_use, uid_validity, next_uid, highest_modseq, subscribed)
-                     VALUES ($1, $2, $3, $4, $5, 1, 1, TRUE)
-                     ON CONFLICT (account_id, name) DO NOTHING",
-                )
-                .bind(Uuid::new_v4())
-                .bind(id)
-                .bind(name)
-                .bind(special_use)
-                .bind(uid_validity)
-                .execute(&mut *tx)
-                .await?;
-            }
             id
         };
 
-        let _ = account_id;
+        // New and existing accounts alike: backfill any missing
+        // canonical special-use mailboxes (tagging a plain mailbox
+        // that already carries the canonical name) and make sure a
+        // quota_usage row exists with usage recomputed from the
+        // messages actually stored.
+        for (idx, (name, special_use)) in SpecialUse::DEFAULTS.into_iter().enumerate() {
+            let role = special_use.jmap_role();
+            sqlx::query(
+                "UPDATE mailboxes SET special_use = $3, updated_at = NOW() \
+                 WHERE account_id = $1 AND LOWER(name) = LOWER($2) AND special_use IS NULL \
+                   AND NOT EXISTS (SELECT 1 FROM mailboxes \
+                                   WHERE account_id = $1 AND special_use = $3)",
+            )
+            .bind(account_id)
+            .bind(name)
+            .bind(role)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO mailboxes (id, account_id, name, special_use, uid_validity, next_uid, highest_modseq, subscribed) \
+                 SELECT $1, $2, $3, $4, $5, 1, 1, TRUE \
+                 WHERE NOT EXISTS (SELECT 1 FROM mailboxes \
+                                   WHERE account_id = $2 \
+                                     AND (special_use = $4 OR LOWER(name) = LOWER($3))) \
+                 ON CONFLICT (account_id, name) DO NOTHING",
+            )
+            .bind(Uuid::new_v4())
+            .bind(account_id)
+            .bind(name)
+            .bind(role)
+            .bind(1000_i64 + idx as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO quota_usage (account_id, used_bytes, message_count, updated_at) \
+             SELECT $1, COALESCE(SUM(size_bytes), 0), COUNT(*), NOW() \
+             FROM messages WHERE account_id = $1 \
+             ON CONFLICT (account_id) DO UPDATE \
+             SET used_bytes = EXCLUDED.used_bytes, \
+                 message_count = EXCLUDED.message_count, \
+                 updated_at = NOW()",
+        )
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+
         tx.commit().await?;
         Ok(())
     }
@@ -336,10 +359,16 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
         password: &str,
         protocol: Protocol,
     ) -> StoreResult<bool> {
-        Ok(self
+        let ok = self
             .authenticate_inner(email, password, Some(protocol))
             .await?
-            && self.protocol_access(email, protocol).await?)
+            && self.protocol_access(email, protocol).await?;
+        if ok {
+            // First-login backfill for accounts provisioned directly
+            // in the database (e.g. by mailox); idempotent.
+            let _ = self.ensure_special_mailboxes(email).await;
+        }
+        Ok(ok)
     }
 
     async fn upsert_app_password(
@@ -403,6 +432,7 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
                 sieve: false,
                 dav: false,
                 jmap: false,
+                eas: false,
             });
         }
         Ok(AccountAccess {
@@ -411,6 +441,8 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
             sieve,
             dav,
             jmap,
+            // No eas_access column yet: ActiveSync follows IMAP access.
+            eas: imap,
         })
     }
 
@@ -442,6 +474,104 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
         Ok(rows.into_iter().map(|(e,)| e).collect())
     }
 
+    async fn ensure_special_mailboxes(&self, account: &str) -> StoreResult<Vec<Mailbox>> {
+        let key = normalize_account(account);
+        let account_id = self.resolve_account_id(&key).await?;
+        // Fast path: all roles present (the common case on login).
+        let present: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT special_use) FROM mailboxes \
+             WHERE account_id = $1 AND special_use IS NOT NULL",
+        )
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if present < SpecialUse::DEFAULTS.len() as i64 {
+            for (idx, (name, special_use)) in SpecialUse::DEFAULTS.into_iter().enumerate() {
+                let role = special_use.jmap_role();
+                sqlx::query(
+                    "UPDATE mailboxes SET special_use = $3, updated_at = NOW() \
+                     WHERE account_id = $1 AND LOWER(name) = LOWER($2) AND special_use IS NULL \
+                       AND NOT EXISTS (SELECT 1 FROM mailboxes \
+                                       WHERE account_id = $1 AND special_use = $3)",
+                )
+                .bind(account_id)
+                .bind(name)
+                .bind(role)
+                .execute(&self.pool)
+                .await?;
+                let inserted = sqlx::query(
+                    "INSERT INTO mailboxes (id, account_id, name, special_use, uid_validity, next_uid, highest_modseq, subscribed) \
+                     SELECT $1, $2, $3, $4, $5, 1, 1, TRUE \
+                     WHERE NOT EXISTS (SELECT 1 FROM mailboxes \
+                                       WHERE account_id = $2 \
+                                         AND (special_use = $4 OR LOWER(name) = LOWER($3))) \
+                     ON CONFLICT (account_id, name) DO NOTHING \
+                     RETURNING id",
+                )
+                .bind(Uuid::new_v4())
+                .bind(account_id)
+                .bind(name)
+                .bind(role)
+                .bind(1000_i64 + idx as i64)
+                .fetch_optional(&self.pool)
+                .await?;
+                if let Some(row) = inserted {
+                    let mailbox_id: Uuid = row.try_get("id")?;
+                    self.events.publish(StoreEvent::MailboxChanged {
+                        account: key.clone(),
+                        mailbox_id,
+                    });
+                }
+            }
+        }
+        self.list_mailboxes(&key).await
+    }
+
+    async fn set_mailbox_special_use(
+        &self,
+        account: &str,
+        name: &str,
+        special_use: Option<SpecialUse>,
+    ) -> StoreResult<()> {
+        let key = normalize_account(account);
+        let norm_name = normalize_mailbox_name(name);
+        let account_id = self.resolve_account_id(&key).await?;
+        if let Some(su) = special_use {
+            let taken: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM mailboxes \
+                 WHERE account_id = $1 AND special_use = $2 AND name <> $3",
+            )
+            .bind(account_id)
+            .bind(su.jmap_role())
+            .bind(&norm_name)
+            .fetch_optional(&self.pool)
+            .await?;
+            if taken.is_some() {
+                return Err(StoreError::InvalidArgument(format!(
+                    "special-use role {} is already assigned to another mailbox",
+                    su.jmap_role()
+                )));
+            }
+        }
+        let updated: Option<(Uuid,)> = sqlx::query_as(
+            "UPDATE mailboxes SET special_use = $3, updated_at = NOW() \
+             WHERE account_id = $1 AND name = $2 RETURNING id",
+        )
+        .bind(account_id)
+        .bind(&norm_name)
+        .bind(special_use_to_db(special_use))
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((mb_id,)) = updated else {
+            return Err(StoreError::MailboxNotFound(norm_name));
+        };
+        self.events.publish(StoreEvent::MailboxChanged {
+            account: key,
+            mailbox_id: mb_id,
+        });
+        Ok(())
+    }
+
     async fn create_mailbox(
         &self,
         account: &str,
@@ -465,6 +595,21 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
                 .await?;
         if exists.is_some() {
             return Err(StoreError::MailboxAlreadyExists(norm_name));
+        }
+        if let Some(su) = special_use {
+            let taken: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM mailboxes WHERE account_id = $1 AND special_use = $2",
+            )
+            .bind(account_id)
+            .bind(su.jmap_role())
+            .fetch_optional(&self.pool)
+            .await?;
+            if taken.is_some() {
+                return Err(StoreError::InvalidArgument(format!(
+                    "special-use role {} is already assigned to another mailbox",
+                    su.jmap_role()
+                )));
+            }
         }
 
         let id = Uuid::new_v4();
@@ -500,15 +645,21 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
         let mut tx = self.pool.begin().await?;
         let (account_id, _) = Self::resolve_account_id_tx(&mut tx, &key).await?;
 
-        let row: Option<(Uuid,)> =
-            sqlx::query_as("SELECT id FROM mailboxes WHERE account_id = $1 AND name = $2")
-                .bind(account_id)
-                .bind(&norm_name)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((mb_id,)) = row else {
+        let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT id, special_use FROM mailboxes WHERE account_id = $1 AND name = $2",
+        )
+        .bind(account_id)
+        .bind(&norm_name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((mb_id, special_use)) = row else {
             return Err(StoreError::MailboxNotFound(norm_name));
         };
+        if let Some(role) = special_use {
+            return Err(StoreError::InvalidArgument(format!(
+                "cannot delete special-use mailbox {norm_name} ({role})"
+            )));
+        }
 
         let (removed_bytes, removed_count): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT, COUNT(*)::BIGINT FROM messages WHERE mailbox_id = $1",
@@ -562,6 +713,21 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
         }
 
         let account_id = self.resolve_account_id(&key).await?;
+        let current: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT special_use FROM mailboxes WHERE account_id = $1 AND name = $2")
+                .bind(account_id)
+                .bind(&old_norm)
+                .fetch_optional(&self.pool)
+                .await?;
+        match current {
+            None => return Err(StoreError::MailboxNotFound(old_norm)),
+            Some((Some(role),)) => {
+                return Err(StoreError::InvalidArgument(format!(
+                    "cannot rename special-use mailbox {old_norm} ({role})"
+                )));
+            }
+            Some((None,)) => {}
+        }
         let conflict: Option<(Uuid,)> =
             sqlx::query_as("SELECT id FROM mailboxes WHERE account_id = $1 AND name = $2")
                 .bind(account_id)
@@ -1612,11 +1778,18 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
 
     async fn get_quota(&self, account: &str) -> StoreResult<QuotaUsage> {
         let key = normalize_account(account);
+        // Usage is computed from the messages actually stored, not
+        // the quota_usage enforcement cache, so IMAP GETQUOTA / JMAP
+        // Quota/get can never drift from reality (and accounts with
+        // no cache row still report their real usage).
         let row: Option<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT a.quota_bytes, COALESCE(q.used_bytes, 0), COALESCE(q.message_count, 0)
-             FROM accounts a
-             LEFT JOIN quota_usage q ON q.account_id = a.id
-             WHERE LOWER(a.email) = $1",
+            "SELECT a.quota_bytes, \
+                    COALESCE(SUM(m.size_bytes), 0)::BIGINT, \
+                    COUNT(m.id)::BIGINT \
+             FROM accounts a \
+             LEFT JOIN messages m ON m.account_id = a.id \
+             WHERE LOWER(a.email) = $1 \
+             GROUP BY a.id, a.quota_bytes",
         )
         .bind(&key)
         .fetch_optional(&self.pool)

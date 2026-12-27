@@ -93,7 +93,31 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
         ))
     }
 
-    /// Creates a new mailbox for an account.
+    /// Ensures the account has every canonical special-use mailbox
+    /// (`SpecialUse::DEFAULTS`: INBOX, Sent, Drafts, Trash, Junk,
+    /// Archive), creating any that are missing and tagging an existing
+    /// mailbox that already carries the canonical name (e.g. a plain
+    /// `Sent` created by another client) with the special-use role
+    /// instead of creating a duplicate. A mailbox that already holds
+    /// the role under a different name is left alone. Idempotent;
+    /// returns the account's full mailbox list. Called for new
+    /// accounts, on `ensure_account` for existing accounts, and after
+    /// successful authentication so accounts provisioned directly in
+    /// the database (e.g. by mailox) are backfilled on first login.
+    async fn ensure_special_mailboxes(&self, account: &str) -> StoreResult<Vec<Mailbox>>;
+
+    /// Sets or clears a mailbox's special-use role. Fails if another
+    /// mailbox of the account already holds that role (roles are
+    /// unique per account, as JMAP requires).
+    async fn set_mailbox_special_use(
+        &self,
+        account: &str,
+        name: &str,
+        special_use: Option<SpecialUse>,
+    ) -> StoreResult<()>;
+
+    /// Creates a new mailbox for an account. Fails if `special_use`
+    /// is already held by another mailbox of the account.
     async fn create_mailbox(
         &self,
         account: &str,

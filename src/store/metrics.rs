@@ -12,6 +12,7 @@ pub enum MetricProtocol {
     Lmtp,
     ManageSieve,
     Jmap,
+    ActiveSync,
 }
 
 /// Lock-free atomic metrics registry shared across IMAP, POP3, LMTP, `ManageSieve`, JMAP, and FTS.
@@ -22,6 +23,7 @@ pub struct MetricsRegistry {
     active_lmtp: AtomicI64,
     active_managesieve: AtomicI64,
     active_jmap: AtomicI64,
+    active_activesync: AtomicI64,
 
     auth_imap_ok: AtomicU64,
     auth_imap_err: AtomicU64,
@@ -31,6 +33,8 @@ pub struct MetricsRegistry {
     auth_managesieve_err: AtomicU64,
     auth_jmap_ok: AtomicU64,
     auth_jmap_err: AtomicU64,
+    auth_activesync_ok: AtomicU64,
+    auth_activesync_err: AtomicU64,
 
     messages_delivered: AtomicU64,
     messages_appended: AtomicU64,
@@ -89,6 +93,7 @@ impl MetricsRegistry {
             MetricProtocol::Lmtp => &self.active_lmtp,
             MetricProtocol::ManageSieve => &self.active_managesieve,
             MetricProtocol::Jmap => &self.active_jmap,
+            MetricProtocol::ActiveSync => &self.active_activesync,
         }
     }
 
@@ -103,6 +108,8 @@ impl MetricsRegistry {
             (MetricProtocol::ManageSieve, false) => &self.auth_managesieve_err,
             (MetricProtocol::Jmap | MetricProtocol::Lmtp, true) => &self.auth_jmap_ok,
             (MetricProtocol::Jmap | MetricProtocol::Lmtp, false) => &self.auth_jmap_err,
+            (MetricProtocol::ActiveSync, true) => &self.auth_activesync_ok,
+            (MetricProtocol::ActiveSync, false) => &self.auth_activesync_err,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -164,6 +171,11 @@ impl MetricsRegistry {
             "dovecrate_active_sessions{{protocol=\"jmap\"}} {}",
             self.active_jmap.load(Ordering::Relaxed)
         );
+        let _ = writeln!(
+            out,
+            "dovecrate_active_sessions{{protocol=\"activesync\"}} {}",
+            self.active_activesync.load(Ordering::Relaxed)
+        );
 
         let _ = writeln!(
             out,
@@ -209,6 +221,16 @@ impl MetricsRegistry {
             out,
             "dovecrate_auth_total{{protocol=\"jmap\",result=\"failure\"}} {}",
             self.auth_jmap_err.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "dovecrate_auth_total{{protocol=\"activesync\",result=\"success\"}} {}",
+            self.auth_activesync_ok.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "dovecrate_auth_total{{protocol=\"activesync\",result=\"failure\"}} {}",
+            self.auth_activesync_err.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
