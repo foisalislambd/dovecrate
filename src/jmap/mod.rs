@@ -19,7 +19,7 @@ use crate::fts::{FtsIndex, FtsQuery};
 use crate::store::{
     AppendRequest, BlobStore, Flag, FlagOperation, FlagUpdate, MailStore, MailboxId,
     MemoryBlobStore, MessageMeta, MetricProtocol, MetricsRegistry, ParsedMime, Protocol,
-    StoreEvent, DEFAULT_QUOTA_BYTES,
+    StoreError, StoreEvent, DEFAULT_QUOTA_BYTES,
 };
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -667,9 +667,18 @@ async fn handle_mailbox_set<S: MailStore>(store: &S, account: &str, args: &Value
                     created.insert(client_id.clone(), json!({"id": mb.id.to_string()}));
                 }
                 Err(e) => {
+                    // Duplicate folder (e.g. mailox re-provisioning INBOX
+                    // that account creation already made) is the JMAP
+                    // `alreadyExists` SetError, so provisioning clients
+                    // can treat it as idempotent success.
+                    let kind = if matches!(e, StoreError::MailboxAlreadyExists(_)) {
+                        "alreadyExists"
+                    } else {
+                        "invalidArguments"
+                    };
                     not_created.insert(
                         client_id.clone(),
-                        json!({"type": "invalidArguments", "description": e.to_string()}),
+                        json!({"type": kind, "description": e.to_string()}),
                     );
                 }
             }
@@ -2457,6 +2466,44 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+
+        // Regression: creating INBOX again (account creation already made
+        // it) must report alreadyExists, not invalidArguments, so mailox
+        // provisioning is idempotent instead of 502.
+        let req3 = json!({
+            "using": [CAP_CORE, CAP_MAIL],
+            "methodCalls": [
+                ["Mailbox/set", {
+                    "accountId": "alice@example.com",
+                    "create": { "inbox": { "name": "INBOX", "role": "inbox" } }
+                }, "m3"]
+            ]
+        });
+        let resp3 = router(JmapState::new(
+            Arc::clone(&store),
+            None,
+            "https://mail.example.com",
+        ))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/jmap")
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req3.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let bytes3 = axum::body::to_bytes(resp3.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed3: Value = serde_json::from_slice(&bytes3).unwrap();
+        assert_eq!(
+            parsed3["methodResponses"][0][1]["notCreated"]["inbox"]["type"],
+            "alreadyExists"
         );
     }
 }
