@@ -535,7 +535,7 @@ async fn activesync_ping_provision_sendmail_autodiscover_options() {
         .unwrap()
         .to_string();
     assert!(commands.contains("FolderSync") && commands.contains("Sync"));
-    assert!(!commands.contains("Search"));
+    assert!(commands.contains("Search") && commands.contains("ItemOperations"));
 
     // Provision handshake (no policy enforced).
     let provision_doc = Element::new(
