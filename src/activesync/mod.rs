@@ -6,15 +6,19 @@
 //! `Ping`, `Provision` (no device policy enforced), `SendMail` /
 //! `SmartReply` / `SmartForward` (via the outbound SMTP relay),
 //! `MoveItems`, `FolderCreate` / `FolderDelete` / `FolderUpdate`,
-//! `GetItemEstimate`, `OPTIONS` discovery, and POX Autodiscover
+//! `GetItemEstimate`, `Search` (Mailbox store, `FreeText`),
+//! `ItemOperations` Fetch (attachment download by `FileReference`,
+//! whole-item fetch by collection/server id or Search `LongId`),
+//! attachment metadata in Sync `ApplicationData`, `OPTIONS`
+//! discovery, and POX Autodiscover
 //! (`/autodiscover/autodiscover.xml`) pointing clients at
 //! `/Microsoft-Server-ActiveSync`.
 //!
 //! Honest scope limits (basic mail sync, not full Exchange parity):
 //! no calendar/contacts/tasks/notes sync (davbay serves those over
-//! CalDAV/CardDAV), no attachment download (`ItemOperations` /
-//! `GetAttachment` are not advertised and attachment metadata is not
-//! emitted), no `Search`, `Settings`, `ResolveRecipients`, or
+//! CalDAV/CardDAV; dovecrate has no davbay client), no legacy
+//! `GetAttachment` (use `ItemOperations`), no GAL search, no
+//! `Settings`, `ResolveRecipients`, or
 //! meeting responses, `FilterType` date windows are ignored (the
 //! whole mailbox syncs, paged by `WindowSize`), and `SmartReply` /
 //! `SmartForward` send the client-composed MIME as-is without
@@ -43,18 +47,18 @@ use uuid::Uuid;
 use crate::jmap::{SubmissionRequest, SubmissionTransport};
 use crate::store::{
     AppendRequest, Flag, FlagOperation, FlagUpdate, MailStore, Mailbox, MessageMeta,
-    MetricProtocol, MetricsRegistry, ParsedMime, Protocol, SpecialUse,
+    MetricProtocol, MetricsRegistry, ParsedMime, Protocol, SearchQuery, SpecialUse,
 };
 use wbxml::{
-    airsync, airsync_base, compose_mail, email, folder, item_estimate, move_items, ping, provision,
-    Element,
+    airsync, airsync_base, compose_mail, email, folder, item_estimate, item_operations, move_items,
+    ping, provision, search, Element,
 };
 
 /// Protocol versions advertised in `OPTIONS` responses.
 pub const PROTOCOL_VERSIONS: &str = "12.1,14.0,14.1";
 /// Commands advertised in `OPTIONS` responses. Only commands this
 /// module actually implements are listed.
-pub const PROTOCOL_COMMANDS: &str = "FolderSync,Sync,Ping,Provision,SendMail,SmartReply,SmartForward,MoveItems,FolderCreate,FolderDelete,FolderUpdate,GetItemEstimate";
+pub const PROTOCOL_COMMANDS: &str = "FolderSync,Sync,Ping,Provision,SendMail,SmartReply,SmartForward,MoveItems,FolderCreate,FolderDelete,FolderUpdate,GetItemEstimate,Search,ItemOperations";
 
 const WBXML_CONTENT_TYPE: &str = "application/vnd.ms-sync.wbxml";
 /// Hard cap on messages returned in one Sync response.
@@ -298,6 +302,8 @@ async fn post_activesync<S: MailStore>(
         "FolderDelete" => folder_delete(&state, &account, doc.as_ref()).await,
         "FolderUpdate" => folder_update(&state, &account, doc.as_ref()).await,
         "GetItemEstimate" => get_item_estimate(&state, &account, doc.as_ref()).await,
+        "Search" => search_cmd(&state, &account, doc.as_ref()).await,
+        "ItemOperations" => item_operations_cmd(&state, &account, doc.as_ref()).await,
         _ => {
             return (
                 StatusCode::NOT_IMPLEMENTED,
@@ -499,8 +505,10 @@ fn format_address(name: Option<&String>, email: &str) -> String {
 }
 
 /// Builds the `ApplicationData` for one message (Email + `AirSyncBase`
-/// Body). `raw` is the stored RFC 5322 message.
-fn application_data(meta: &MessageMeta, raw: &[u8], pref: &BodyPref) -> Element {
+/// Body + attachment metadata). `raw` is the stored RFC 5322 message.
+/// `file_ref` is the `"{mailbox_id}:{uid}"` prefix clients echo back
+/// in `ItemOperations` Fetch `FileReference`s (`{prefix}:{index}`).
+fn application_data(meta: &MessageMeta, raw: &[u8], pref: &BodyPref, file_ref: &str) -> Element {
     let parsed = ParsedMime::parse(raw);
     let mut children = Vec::new();
     let join = |addrs: &[crate::store::EmailAddress]| {
@@ -623,6 +631,63 @@ fn application_data(meta: &MessageMeta, raw: &[u8], pref: &BodyPref) -> Element 
         airsync_base::NATIVE_BODY_TYPE,
         body_kind.to_string(),
     ));
+    if !parsed.attachments.is_empty() {
+        let attachments = parsed
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(idx, att)| {
+                let mut fields = vec![
+                    Element::text(
+                        airsync_base::PAGE,
+                        airsync_base::DISPLAY_NAME,
+                        att.filename
+                            .clone()
+                            .unwrap_or_else(|| format!("attachment-{}", idx + 1)),
+                    ),
+                    Element::text(
+                        airsync_base::PAGE,
+                        airsync_base::FILE_REFERENCE,
+                        format!("{file_ref}:{}", idx + 1),
+                    ),
+                    // Method 1 = normal attachment.
+                    Element::text(airsync_base::PAGE, airsync_base::METHOD, "1"),
+                    Element::text(
+                        airsync_base::PAGE,
+                        airsync_base::ESTIMATED_DATA_SIZE,
+                        att.size_bytes.to_string(),
+                    ),
+                    Element::text(
+                        airsync_base::PAGE,
+                        airsync_base::CONTENT_TYPE,
+                        att.content_type.clone(),
+                    ),
+                ];
+                if let Some(cid) = &att.content_id {
+                    fields.push(Element::text(
+                        airsync_base::PAGE,
+                        airsync_base::CONTENT_ID,
+                        cid.clone(),
+                    ));
+                }
+                let inline = att
+                    .disposition
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("inline"));
+                fields.push(Element::text(
+                    airsync_base::PAGE,
+                    airsync_base::IS_INLINE,
+                    if inline { "1" } else { "0" },
+                ));
+                Element::new(airsync_base::PAGE, airsync_base::ATTACHMENT, fields)
+            })
+            .collect();
+        children.push(Element::new(
+            airsync_base::PAGE,
+            airsync_base::ATTACHMENTS,
+            attachments,
+        ));
+    }
     Element::new(airsync::PAGE, airsync::APPLICATION_DATA, children)
 }
 
@@ -644,7 +709,7 @@ async fn message_element<S: MailStore>(
         token,
         vec![
             Element::text(airsync::PAGE, airsync::SERVER_ID, meta.uid.to_string()),
-            application_data(meta, &raw, pref),
+            application_data(meta, &raw, pref, &format!("{mailbox_id}:{}", meta.uid)),
         ],
     )
 }
@@ -809,6 +874,7 @@ async fn sync_collection<S: MailStore>(
                                         &stored.meta,
                                         &stored.body,
                                         &pref,
+                                        &format!("{mailbox_id}:{uid}"),
                                     ));
                                     responses.push(resp);
                                     continue;
@@ -1529,6 +1595,453 @@ async fn get_item_estimate<S: MailStore>(
         item_estimate::GET_ITEM_ESTIMATE,
         responses,
     ))
+}
+
+/// Collects `FreeText` terms and an optional `CollectionId` scope
+/// from a Search `Query` tree (`And`/`Or`/`EqualTo` wrappers).
+/// Date predicates (`GreaterThan`/`LessThan` on `DateReceived`) are
+/// ignored, like `FilterType` windows in Sync.
+fn collect_search_query(el: &Element, terms: &mut Vec<String>, collection: &mut Option<String>) {
+    if el.page == search::PAGE && el.token == search::FREE_TEXT {
+        if let Some(text) = el.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            terms.push(text.to_string());
+        }
+    }
+    if el.page == search::PAGE && el.token == search::EQUAL_TO {
+        // EqualTo children: the property element (e.g. AirSync
+        // CollectionId, empty) plus a Search Value.
+        let is_collection = el
+            .children
+            .iter()
+            .any(|c| c.page == airsync::PAGE && c.token == airsync::COLLECTION_ID);
+        if is_collection {
+            if let Some(value) = el.child_text(search::PAGE, search::VALUE) {
+                *collection = Some(value.to_string());
+            }
+        }
+    }
+    for child in &el.children {
+        collect_search_query(child, terms, collection);
+    }
+}
+
+/// `Search` command, Mailbox store only (no GAL). Free-text terms
+/// must all match (subject/from/to/body via the store text search);
+/// results are newest first, paged by the request `Range`.
+async fn search_cmd<S: MailStore>(
+    state: &ActiveSyncState<S>,
+    account: &str,
+    doc: Option<&Element>,
+) -> CmdResult {
+    let Some(doc) = doc else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Search requires a WBXML body".into(),
+        ));
+    };
+    let store_el = doc.child(search::PAGE, search::STORE);
+    let store_name = store_el
+        .and_then(|st| st.child_text(search::PAGE, search::NAME))
+        .unwrap_or("Mailbox")
+        .to_string();
+    let store_response = |status: u32, results: Vec<Element>, range: &str, total: usize| {
+        let mut store_children = vec![Element::text(
+            search::PAGE,
+            search::STATUS,
+            status.to_string(),
+        )];
+        store_children.extend(results);
+        store_children.push(Element::text(search::PAGE, search::RANGE, range));
+        store_children.push(Element::text(
+            search::PAGE,
+            search::TOTAL,
+            total.to_string(),
+        ));
+        Element::new(
+            search::PAGE,
+            search::SEARCH,
+            vec![
+                Element::text(search::PAGE, search::STATUS, "1"),
+                Element::new(
+                    search::PAGE,
+                    search::RESPONSE,
+                    vec![Element::new(search::PAGE, search::STORE, store_children)],
+                ),
+            ],
+        )
+    };
+    if !store_name.eq_ignore_ascii_case("Mailbox") {
+        // GAL / DocumentLibrary search is not implemented.
+        return Ok(store_response(3, Vec::new(), "0-0", 0));
+    }
+    let mut terms = Vec::new();
+    let mut collection = None;
+    if let Some(query) = store_el.and_then(|st| st.child(search::PAGE, search::QUERY)) {
+        collect_search_query(query, &mut terms, &mut collection);
+    }
+    let (range_start, range_end) = store_el
+        .and_then(|st| st.child(search::PAGE, search::OPTIONS))
+        .and_then(|o| o.child_text(search::PAGE, search::RANGE))
+        .and_then(|r| {
+            let (a, b) = r.split_once('-')?;
+            Some((
+                a.trim().parse::<usize>().ok()?,
+                b.trim().parse::<usize>().ok()?,
+            ))
+        })
+        .unwrap_or((0, 99));
+    let _ = state.store.ensure_special_mailboxes(account).await;
+    let mailboxes = state
+        .store
+        .list_mailboxes(account)
+        .await
+        .map_err(server_error)?;
+    let scoped: Vec<&Mailbox> = match &collection {
+        Some(id) => mailboxes
+            .iter()
+            .filter(|mb| mb.id.to_string() == *id)
+            .collect(),
+        None => mailboxes.iter().collect(),
+    };
+    // (internal_date, mailbox_id, uid)
+    let mut hits: Vec<(i64, Uuid, u32)> = Vec::new();
+    for mb in scoped {
+        let mut uids: Option<Vec<u32>> = None;
+        for term in &terms {
+            let query = SearchQuery {
+                text_contains: Some(term.clone()),
+                ..SearchQuery::default()
+            };
+            let found = state
+                .store
+                .search_messages(account, mb.id, &query)
+                .await
+                .unwrap_or_default();
+            uids = Some(match uids {
+                None => found,
+                Some(prev) => prev.into_iter().filter(|u| found.contains(u)).collect(),
+            });
+        }
+        let uids = match uids {
+            Some(uids) => uids,
+            None => state
+                .store
+                .list_messages(account, mb.id)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|m| m.uid)
+                .collect(),
+        };
+        for uid in uids {
+            if let Ok(meta) = state.store.get_message_meta(account, mb.id, uid).await {
+                hits.push((meta.internal_date.timestamp(), mb.id, uid));
+            }
+        }
+    }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+    let total = hits.len();
+    let pref = BodyPref {
+        kind: 1,
+        truncation: DEFAULT_TRUNCATION,
+    };
+    let mut results = Vec::new();
+    for (_, mailbox_id, uid) in hits
+        .iter()
+        .skip(range_start)
+        .take(range_end + 1 - range_start.min(range_end + 1))
+    {
+        let Ok(stored) = state.store.get_message(account, *mailbox_id, *uid).await else {
+            continue;
+        };
+        let mut properties = vec![
+            Element::text(airsync::PAGE, airsync::CLASS, "Email"),
+            Element::text(
+                airsync::PAGE,
+                airsync::COLLECTION_ID,
+                mailbox_id.to_string(),
+            ),
+            Element::text(airsync::PAGE, airsync::SERVER_ID, uid.to_string()),
+        ];
+        let app_data = application_data(
+            &stored.meta,
+            &stored.body,
+            &pref,
+            &format!("{mailbox_id}:{uid}"),
+        );
+        properties.extend(app_data.children);
+        results.push(Element::new(
+            search::PAGE,
+            search::RESULT,
+            vec![
+                Element::text(search::PAGE, search::LONG_ID, format!("{mailbox_id}:{uid}")),
+                Element::new(search::PAGE, search::PROPERTIES, properties),
+            ],
+        ));
+    }
+    let shown_end = if results.is_empty() {
+        range_start
+    } else {
+        range_start + results.len() - 1
+    };
+    Ok(store_response(
+        1,
+        results,
+        &format!("{range_start}-{shown_end}"),
+        total,
+    ))
+}
+
+/// Extracts the Nth (1-based) attachment's decoded bytes + content
+/// type from a stored message, matching the order `ParsedMime`
+/// reports attachment metadata in.
+fn extract_attachment(raw: &[u8], index: usize) -> Option<(Vec<u8>, String)> {
+    use mail_parser::MimeHeaders as _;
+    if index == 0 {
+        return None;
+    }
+    let parsed = mail_parser::MessageParser::default().parse(raw)?;
+    let part = parsed.attachments().nth(index - 1)?;
+    let content_type = part.content_type().map_or_else(
+        || "application/octet-stream".to_string(),
+        |ct| match ct.subtype() {
+            Some(sub) => format!("{}/{}", ct.ctype(), sub),
+            None => ct.ctype().to_string(),
+        },
+    );
+    Some((part.contents().to_vec(), content_type))
+}
+
+/// `ItemOperations` command: Fetch an attachment by `FileReference`
+/// (from Sync/Search attachment metadata), or a whole item by
+/// `CollectionId`+`ServerId` / Search `LongId`. `EmptyFolderContents`
+/// is not implemented (answered with status 9, nothing deleted).
+async fn item_operations_cmd<S: MailStore>(
+    state: &ActiveSyncState<S>,
+    account: &str,
+    doc: Option<&Element>,
+) -> CmdResult {
+    let Some(doc) = doc else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "ItemOperations requires a WBXML body".into(),
+        ));
+    };
+    let mut responses = Vec::new();
+    for child in &doc.children {
+        if child.page != item_operations::PAGE {
+            continue;
+        }
+        match child.token {
+            item_operations::FETCH => {
+                responses.push(item_fetch(state, account, child).await);
+            }
+            item_operations::EMPTY_FOLDER_CONTENTS => {
+                responses.push(Element::new(
+                    item_operations::PAGE,
+                    item_operations::EMPTY_FOLDER_CONTENTS,
+                    vec![Element::text(
+                        item_operations::PAGE,
+                        item_operations::STATUS,
+                        "9",
+                    )],
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(Element::new(
+        item_operations::PAGE,
+        item_operations::ITEM_OPERATIONS,
+        vec![
+            Element::text(item_operations::PAGE, item_operations::STATUS, "1"),
+            Element::new(item_operations::PAGE, item_operations::RESPONSE, responses),
+        ],
+    ))
+}
+
+async fn item_fetch<S: MailStore>(
+    state: &ActiveSyncState<S>,
+    account: &str,
+    fetch: &Element,
+) -> Element {
+    let store_name = fetch
+        .child_text(item_operations::PAGE, item_operations::STORE)
+        .unwrap_or("Mailbox")
+        .to_string();
+    let file_ref = fetch
+        .child_text(airsync_base::PAGE, airsync_base::FILE_REFERENCE)
+        .map(str::to_string);
+    let long_id = fetch
+        .child_text(search::PAGE, search::LONG_ID)
+        .map(str::to_string);
+    let collection_id = fetch
+        .child_text(airsync::PAGE, airsync::COLLECTION_ID)
+        .map(str::to_string);
+    let server_id = fetch
+        .child_text(airsync::PAGE, airsync::SERVER_ID)
+        .map(str::to_string);
+    let fail = |status: u32| {
+        let mut children = vec![
+            Element::text(
+                item_operations::PAGE,
+                item_operations::STATUS,
+                status.to_string(),
+            ),
+            Element::text(
+                item_operations::PAGE,
+                item_operations::STORE,
+                store_name.clone(),
+            ),
+        ];
+        if let Some(fr) = &file_ref {
+            children.push(Element::text(
+                airsync_base::PAGE,
+                airsync_base::FILE_REFERENCE,
+                fr.clone(),
+            ));
+        }
+        if let Some(cid) = &collection_id {
+            children.push(Element::text(
+                airsync::PAGE,
+                airsync::COLLECTION_ID,
+                cid.clone(),
+            ));
+        }
+        if let Some(sid) = &server_id {
+            children.push(Element::text(
+                airsync::PAGE,
+                airsync::SERVER_ID,
+                sid.clone(),
+            ));
+        }
+        Element::new(item_operations::PAGE, item_operations::FETCH, children)
+    };
+    if !store_name.eq_ignore_ascii_case("Mailbox") {
+        return fail(9); // store unknown / unsupported
+    }
+    // Attachment fetch: FileReference = "{mailbox_id}:{uid}:{index}".
+    if let Some(fr) = &file_ref {
+        let parts: Vec<&str> = fr.split(':').collect();
+        let parsed = match parts.as_slice() {
+            [mb, uid, idx] => match (
+                Uuid::parse_str(mb),
+                uid.parse::<u32>(),
+                idx.parse::<usize>(),
+            ) {
+                (Ok(mb), Ok(uid), Ok(idx)) => Some((mb, uid, idx)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((mailbox_id, uid, index)) = parsed else {
+            return fail(3); // invalid combination of IDs
+        };
+        let Ok(raw) = state.store.get_message_body(account, mailbox_id, uid).await else {
+            return fail(6); // item not found
+        };
+        let Some((bytes, content_type)) = extract_attachment(&raw, index) else {
+            return fail(6);
+        };
+        let total = bytes.len();
+        // Optional byte Range in Options ("start-end", inclusive).
+        let range = fetch
+            .child(item_operations::PAGE, item_operations::OPTIONS)
+            .and_then(|o| o.child_text(item_operations::PAGE, item_operations::RANGE))
+            .and_then(|r| {
+                let (a, b) = r.split_once('-')?;
+                Some((
+                    a.trim().parse::<usize>().ok()?,
+                    b.trim().parse::<usize>().ok()?,
+                ))
+            });
+        let (slice, range_text) = match range {
+            Some((start, end)) if start < total => {
+                let end = end.min(total - 1);
+                (bytes[start..=end].to_vec(), format!("{start}-{end}"))
+            }
+            Some(_) => return fail(8), // invalid byte-range
+            None => (bytes, format!("0-{}", total.saturating_sub(1))),
+        };
+        let mut data = Element::empty(item_operations::PAGE, item_operations::DATA);
+        data.opaque = Some(slice);
+        return Element::new(
+            item_operations::PAGE,
+            item_operations::FETCH,
+            vec![
+                Element::text(item_operations::PAGE, item_operations::STATUS, "1"),
+                Element::text(item_operations::PAGE, item_operations::STORE, store_name),
+                Element::text(airsync_base::PAGE, airsync_base::FILE_REFERENCE, fr.clone()),
+                Element::new(
+                    item_operations::PAGE,
+                    item_operations::PROPERTIES,
+                    vec![
+                        Element::text(airsync_base::PAGE, airsync_base::CONTENT_TYPE, content_type),
+                        Element::text(
+                            airsync_base::PAGE,
+                            airsync_base::ESTIMATED_DATA_SIZE,
+                            total.to_string(),
+                        ),
+                        data,
+                    ],
+                ),
+                Element::text(item_operations::PAGE, item_operations::RANGE, range_text),
+                Element::text(
+                    item_operations::PAGE,
+                    item_operations::TOTAL,
+                    total.to_string(),
+                ),
+            ],
+        );
+    }
+    // Whole-item fetch by CollectionId+ServerId or Search LongId.
+    let ids = match (&collection_id, &server_id, &long_id) {
+        (Some(cid), Some(sid), _) => Some((cid.clone(), sid.clone())),
+        (_, _, Some(long)) => long
+            .rsplit_once(':')
+            .map(|(cid, sid)| (cid.to_string(), sid.to_string())),
+        _ => None,
+    };
+    let Some((cid, sid)) = ids else {
+        return fail(3);
+    };
+    let (Ok(mailbox_id), Ok(uid)) = (Uuid::parse_str(&cid), sid.parse::<u32>()) else {
+        return fail(3);
+    };
+    let Ok(stored) = state.store.get_message(account, mailbox_id, uid).await else {
+        return fail(6);
+    };
+    let pref = BodyPref {
+        kind: 1,
+        truncation: DEFAULT_TRUNCATION,
+    };
+    let mut properties = vec![
+        Element::text(airsync::PAGE, airsync::CLASS, "Email"),
+        Element::text(airsync::PAGE, airsync::COLLECTION_ID, cid),
+        Element::text(airsync::PAGE, airsync::SERVER_ID, sid),
+    ];
+    properties.extend(
+        application_data(
+            &stored.meta,
+            &stored.body,
+            &pref,
+            &format!("{mailbox_id}:{uid}"),
+        )
+        .children,
+    );
+    Element::new(
+        item_operations::PAGE,
+        item_operations::FETCH,
+        vec![
+            Element::text(item_operations::PAGE, item_operations::STATUS, "1"),
+            Element::text(item_operations::PAGE, item_operations::STORE, store_name),
+            Element::new(
+                item_operations::PAGE,
+                item_operations::PROPERTIES,
+                properties,
+            ),
+        ],
+    )
 }
 
 fn xml_escape(s: &str) -> String {
